@@ -695,7 +695,11 @@ int main(int argc, char **argv) {
         struct caller_result { esp_err_t result = ESP_FAIL; bool done = false; std::mutex mutex; std::condition_variable cv; } a, b;
         std::thread caller_a([&] { const auto result = event_log_quiesce(20); { std::lock_guard<std::mutex> lock(a.mutex); a.result = result; a.done = true; } a.cv.notify_all(); });
         event_log_shim::wait_for_timed_wait_registration(caller_a.get_id());
-        std::thread caller_b([&] { const auto result = event_log_quiesce(200); { std::lock_guard<std::mutex> lock(b.mutex); b.result = result; b.done = true; } b.cv.notify_all(); });
+        /* The long caller keeps a deadline far above anything this scenario
+         * advances: its success must come from the owner being released, not
+         * from the budget running out first. The short caller (20 ms) keeps the
+         * timeout branch covered, so the two deadlines stay independent. */
+        std::thread caller_b([&] { const auto result = event_log_quiesce(30000); { std::lock_guard<std::mutex> lock(b.mutex); b.result = result; b.done = true; } b.cv.notify_all(); });
         event_log_shim::wait_for_timed_wait_registration(caller_b.get_id());
         { std::lock_guard<std::mutex> lock(a.mutex); assert(!a.done); }
         { std::lock_guard<std::mutex> lock(b.mutex); assert(!b.done); }
@@ -724,7 +728,7 @@ int main(int argc, char **argv) {
         // ticks the owner still needs depends on when each caller registered,
         // so pump until it reports instead of assuming one fixed advance. This
         // is what made the scenario flaky on the CI runner (a fixed +50 ticks
-        // left the 200 ms deadline short and the wall-clock wait expired).
+        // left the deadline short and the wall-clock wait expired).
         for (int step = 0; step < 100; ++step) {
             {
                 std::lock_guard<std::mutex> lock(b.mutex);
