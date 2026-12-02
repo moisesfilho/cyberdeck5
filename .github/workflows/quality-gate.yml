@@ -40,6 +40,11 @@ jobs:
             components/cyberdeck/src/apps/shell/cyberdeck_cat_worker.cpp
           clang-format --dry-run --Werror \
             components/cyberdeck/src/apps/system/cyberdeck_time_sync.cpp
+          # Portal lifecycle and its pure close policy (whole files: they are new).
+          clang-format --dry-run --Werror \
+            components/cyberdeck/src/apps/portal/cyberdeck_portal_lifecycle.cpp \
+            components/cyberdeck/include/apps/portal/cyberdeck_portal_lifecycle.h \
+            components/cyberdeck/include/apps/portal/cyberdeck_portal_close_policy.h
           clang-format --dry-run --Werror \
             components/cyberdeck/include/apps/network/cyberdeck_netdiag_app.h \
             components/cyberdeck/include/apps/network/cyberdeck_netdiag_controller.h \
@@ -127,8 +132,8 @@ jobs:
             components/cyberdeck/include/apps/music/cyberdeck_music_browser.h \
             components/cyberdeck/src/apps/music/cyberdeck_music_browser.cpp \
             tests/host/keymap/test_music_browser.cpp
-          # The authenticated upload transport and the image viewer are new
-          # code; their production headers/sources and test TUs stay inside
+          # The authenticated upload transport, pure portal policy/filesystem, and image
+          # viewer are new code; their headers/sources and test TUs stay inside
           # the format gate so the omission that shipped unformatted files
           # cannot happen again.  Vendored third_party sources (miniz/TJpgDec)
           # are upstream copies and are deliberately not reformatted here;
@@ -136,6 +141,72 @@ jobs:
           clang-format --dry-run --Werror \
             components/cyberdeck/include/apps/control/cyberdeck_control_upload.h \
             components/cyberdeck/src/apps/control/cyberdeck_control_upload.cpp \
+            components/cyberdeck/include/apps/portal/cyberdeck_portal_policy.h \
+            components/cyberdeck/src/apps/portal/cyberdeck_portal_policy.cpp \
+            components/cyberdeck/include/apps/portal/cyberdeck_portal_fs.h \
+            components/cyberdeck/src/apps/portal/cyberdeck_portal_fs.cpp \
+            components/cyberdeck/include/apps/portal/cyberdeck_portal_names.h \
+            components/cyberdeck/src/apps/portal/cyberdeck_portal_names.cpp \
+            components/cyberdeck/include/apps/portal/cyberdeck_portal_fat.h \
+            components/cyberdeck/src/apps/portal/cyberdeck_portal_fat.cpp \
+            components/cyberdeck/include/apps/portal/cyberdeck_portal_mdelete.h \
+            components/cyberdeck/src/apps/portal/cyberdeck_portal_mdelete.cpp \
+            tests/host/keymap/test_portal_mdelete.cpp \
+            components/cyberdeck/include/apps/portal/cyberdeck_portal_upload.h \
+            components/cyberdeck/src/apps/portal/cyberdeck_portal_upload.cpp \
+            tests/host/keymap/test_portal_upload.cpp \
+            components/cyberdeck/include/apps/portal/cyberdeck_portal_handoff.h \
+            components/cyberdeck/src/apps/portal/cyberdeck_portal_handoff.cpp \
+            components/cyberdeck/include/apps/portal/cyberdeck_portal_launch_rtos.h \
+            components/cyberdeck/include/apps/portal/cyberdeck_portal_launch_adapter.h \
+            components/cyberdeck/include/apps/portal/cyberdeck_portal_launch_esp.h \
+            components/cyberdeck/src/apps/portal/cyberdeck_portal_launch_adapter.cpp \
+            components/cyberdeck/src/apps/portal/cyberdeck_portal_launch_esp.cpp \
+            tests/host/keymap/test_portal_launch_adapter.cpp \
+            tests/host/keymap/test_portal_handoff.cpp \
+            components/cyberdeck/include/apps/portal/cyberdeck_portal_input_fence.h \
+            components/cyberdeck/src/apps/portal/cyberdeck_portal_input_fence.cpp \
+            components/cyberdeck/include/apps/portal/cyberdeck_portal_input_fence_ui.h \
+            tests/host/keymap/test_portal_input_fence.cpp \
+            components/cyberdeck/include/apps/portal/cyberdeck_portal_click_gate.h \
+            components/cyberdeck/src/apps/portal/cyberdeck_portal_click_gate.cpp \
+            tests/host/keymap/test_portal_click_gate.cpp \
+            components/cyberdeck/include/apps/serial/cyberdeck_serial_keyboard.h \
+            components/cyberdeck/src/apps/serial/cyberdeck_serial_keyboard.cpp \
+            tests/host/keymap/test_serial_keyboard.cpp \
+            components/cyberdeck/include/apps/control/cyberdeck_control_input.h \
+            components/cyberdeck/src/apps/control/cyberdeck_control_input.cpp \
+            tests/host/keymap/test_control_input.cpp \
+            components/cyberdeck/include/apps/wifi/cyberdeck_wifi_survey_export_lifecycle.h \
+            components/cyberdeck/src/apps/wifi/cyberdeck_wifi_survey_export_lifecycle.cpp \
+            components/cyberdeck/include/apps/wifi/cyberdeck_wifi_state_listener_registry.h \
+            components/cyberdeck/src/apps/wifi/cyberdeck_wifi_state_listener_registry.cpp \
+            tests/host/keymap/test_wifi_state_listener_registry.cpp \
+            components/cyberdeck/include/apps/wifi/cyberdeck_wifi_stop_lifecycle.h \
+            components/cyberdeck/src/apps/wifi/cyberdeck_wifi_stop_lifecycle.cpp \
+            components/cyberdeck/include/apps/wifi/cyberdeck_wifi_stop_runner.h \
+            components/cyberdeck/src/apps/wifi/cyberdeck_wifi_stop_runner.cpp \
+            tests/host/keymap/test_wifi_stop_runner.cpp \
+            tests/host/keymap/test_wifi_stop_lifecycle.cpp \
+            components/cyberdeck/include/apps/wifi/cyberdeck_wifi_runner_common.h \
+            components/cyberdeck/include/apps/wifi/cyberdeck_wifi_start_runner.h \
+            components/cyberdeck/src/apps/wifi/cyberdeck_wifi_start_runner.cpp \
+            tests/host/keymap/test_wifi_start_runner.cpp \
+            components/cyberdeck/include/apps/runtime/cyberdeck_deinit_coordinator.h \
+            components/cyberdeck/src/apps/runtime/cyberdeck_deinit_coordinator.cpp \
+            tests/host/keymap/test_deinit_coordinator.cpp \
+            components/cyberdeck/include/apps/runtime/cyberdeck_ui_failure_ack.h \
+            components/cyberdeck/src/apps/runtime/cyberdeck_ui_failure_ack.cpp \
+            tests/host/keymap/test_ui_failure_ack.cpp \
+            tests/host/keymap/test_ui_failure_ack_click.cpp \
+            tests/host/keymap/test_wifi_survey_export_lifecycle.cpp \
+            tests/host/keymap/test_portal_fat_mbedtls.cpp \
+            tests/host/keymap/mbedtls_shim/mbedtls/md.h \
+            tests/host/keymap/hash_shim/sha256_host.h \
+            tests/host/keymap/test_portal_policy.cpp \
+            tests/host/keymap/test_portal_fs.cpp \
+            tests/host/keymap/test_portal_names.cpp \
+            tests/host/keymap/test_portal_fat.cpp \
             components/cyberdeck/include/apps/image/cyberdeck_image_app.h \
             components/cyberdeck/include/apps/image/cyberdeck_image_bmp.h \
             components/cyberdeck/include/apps/image/cyberdeck_image_decode.h \
@@ -183,6 +254,26 @@ jobs:
           # broader whitespace style outside this gate.
           ruff format --check tests/host/keymap/test_shell_session_contract.py
           ruff check --select F tests/host/keymap/test_shell_session_contract.py
+          # The SD handoff contracts are new Python code too: same layout and F
+          # bar as the shell-session contract. The pre-existing coverage-guard
+          # test only gains the reviewed allowlist entry, so it stays on the F
+          # selector to keep its legacy layout.
+          NEW_CONTRACTS=(
+            tests/host/keymap/test_portal_http_contract.py
+            tests/host/keymap/test_portal_input_fence_contract.py
+            tests/host/keymap/test_portal_lifecycle_contract.py
+            tests/host/keymap/test_serial_click_drain_contract.py
+            tests/host/keymap/test_time_sync_stop_ack_contract.py
+            tests/host/keymap/test_ui_failure_binding_contract.py
+            tests/host/keymap/test_ui_resource_presence_contract.py
+            tests/host/keymap/test_wifi_start_runner_contract.py
+            tests/host/keymap/test_wifi_state_callback_remove_contract.py
+            tests/host/keymap/test_wifi_stop_runner_contract.py
+            tests/host/keymap/test_wifi_survey_quiesce_contract.py
+          )
+          ruff format --check "${NEW_CONTRACTS[@]}"
+          ruff check --select F "${NEW_CONTRACTS[@]}" \
+            tests/host/keymap/test_coverage_scope_guard.py
       - name: Lint, smells, and security
         run: |
           cppcheck --enable=warning,performance,portability \

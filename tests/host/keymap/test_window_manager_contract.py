@@ -936,8 +936,13 @@ def check_ui_uses_composed_root(ui: str) -> None:
     require(adapter_failure is not None,
             "a failed adapter init must have a failure branch")
     if adapter_failure is not None:
-        require("destroy_ui_resource_handles()" in adapter_failure.group("body"),
-                "a failed adapter init must unwind the partially built UI")
+        failed = adapter_failure.group("body")
+        require("ui_init_failed(ESP_ERR_NO_MEM)" in failed,
+                "a failed adapter init must close ingress through the sticky "
+                "ui_init_failed() path (A0)")
+        require("destroy_ui_resource_handles()" not in failed,
+                "the init failure path must not destroy the partially built UI "
+                "under the display lock (A0 preserves it; A1 drains outside)")
     create_failure = re.search(
         r"if\s*\(\s*window_manager\.policy\(\)\.create\([^)]*\)\s*!=\s*"
         r"cyberdeck_window_manager::view_status::ok\s*\)\s*\{(?P<body>.*?)\}",
@@ -945,8 +950,27 @@ def check_ui_uses_composed_root(ui: str) -> None:
     require(create_failure is not None,
             "a refused shell surface registration must have a failure branch")
     if create_failure is not None:
-        require("destroy_ui_resource_handles()" in create_failure.group("body"),
-                "a refused registration must unwind the composed root")
+        refused = create_failure.group("body")
+        require("ui_init_failed(ESP_ERR_NO_MEM)" in refused,
+                "a refused registration must close ingress through the sticky "
+                "ui_init_failed() path")
+        require("destroy_ui_resource_handles()" not in refused,
+                "a refused registration must not destroy the composed root "
+                "under the display lock")
+
+    # The sticky failure helper is the one place allowed to react to an init
+    # failure: it closes ingress without any destructive cleanup, join, wait or
+    # task deletion, because app_main runs the A1 drain after the single unlock.
+    failure_helper = function_body(ui, "esp_err_t ui_init_failed(esp_err_t error)")
+    require("s_ui_init_failed = true;" in failure_helper and
+            "s_ui_ready = false;" in failure_helper,
+            "ui_init_failed must publish the sticky failure and leave the UI not ready")
+    require("close_admission_nowait();" in failure_helper,
+            "ui_init_failed must close synthetic click ingress without waiting")
+    for forbidden in ("destroy_ui_resource_handles(", "vTaskDelete(",
+                      "xSemaphoreTake(", "portMAX_DELAY"):
+        require(forbidden not in failure_helper,
+                f"ui_init_failed must stay non-destructive and non-blocking ({forbidden})")
 
     # The header view attaches to the adapter's persistent bar, so the bar is
     # never rebuilt per app and never duplicated by the UI.
@@ -958,7 +982,12 @@ def check_ui_uses_composed_root(ui: str) -> None:
 
 def check_ui_teardown_before_deinit(ui: str) -> None:
     """TEST-WM-07: the shell surface is torn down before the root is released."""
-    destroy = function_body(ui, "void destroy_ui_resource_handles(")
+    destroy = function_body(ui, "bool destroy_ui_resource_handles()")
+    require("wifi_remove_state_callback_bounded(on_wifi_state, nullptr, 0)" in destroy and
+            destroy.find("return false;") < destroy.find("lv_timer_del("),
+            "destroy_ui_resource_handles must fail closed (no widget deletion) "
+            "when the wifi listener cannot be removed within its zero-wait "
+            "budget")
     guard = re.search(r"if\s*\(\s*!s_shell_view_context\.empty\(\)\s*\)\s*"
                       r"\{(?P<body>.*?)\n    \}", destroy, re.S)
     require(guard is not None,
@@ -986,8 +1015,14 @@ def check_ui_teardown_before_deinit(ui: str) -> None:
     require('extern "C" void cyberdeck_ui_deinit(' in ui,
             "the UI must keep a single deinit entry point")
     deinit = function_body(ui, 'extern "C" void cyberdeck_ui_deinit(')
-    require("destroy_ui_resource_handles();" in deinit,
-            "the UI deinit must route through the single teardown pass")
+    require("if (!destroy_ui_resource_handles()) {" in deinit,
+            "the UI deinit must route through the single fail-closed teardown pass")
+    require(deinit.count("destroy_ui_resource_handles()") == 1,
+            "the UI deinit must invoke the teardown pass exactly once")
+    failure_exit = deinit[deinit.index("if (!destroy_ui_resource_handles()) {"):]
+    require("ESP_LOGW" in failure_exit and "return;" in failure_exit,
+            "a failed teardown must be reported and return without destroying a "
+            "partially cleaned UI")
 
 
 def check_wiring(component: str, guard: str, makefile: str, codemap: str) -> None:

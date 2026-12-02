@@ -48,6 +48,12 @@ NEWLY_ALLOWLISTED = frozenset({
     "components/cyberdeck/src/platform/sensors/cyberdeck_expander_device.cpp",
     "components/cyberdeck/src/apps/control/cyberdeck_control_server.cpp",
     "components/cyberdeck/src/apps/image/cyberdeck_image_app.cpp",
+    "components/cyberdeck/src/apps/portal/cyberdeck_portal_launch_esp.cpp",
+    "components/cyberdeck/src/apps/portal/cyberdeck_portal_lifecycle.cpp",
+    # esp_http_server/LWIP/FreeRTOS adapter; its fence, session/CSRF, no-clobber
+    # and verified-upload wiring is pinned by test_portal_http_contract.py.
+    "components/cyberdeck/src/apps/portal/cyberdeck_portal_http.cpp",
+    "components/cyberdeck/src/platform/display/cyberdeck_serial_click_injector.cpp",
 })
 
 # The pre-existing USB Host/UAC hardware adapter. It is the single TU covered
@@ -81,6 +87,7 @@ EDITOR_VIEW = "components/cyberdeck/src/platform/display/cyberdeck_editor_view.c
 MUSIC_VIEW = "components/cyberdeck/src/platform/display/cyberdeck_music_view.cpp"
 ELIGIBLE = "components/cyberdeck/src/apps/pure.cpp"
 NETDIAG_APP = "components/cyberdeck/src/apps/network/cyberdeck_netdiag_app.cpp"
+WIFI_START_RUNNER = "components/cyberdeck/src/apps/wifi/cyberdeck_wifi_start_runner.cpp"
 REQUIRED_COVERED = frozenset({
     NETDIAG_APP,
     "components/cyberdeck/src/apps/network/cyberdeck_netdiag_controller.cpp",
@@ -88,6 +95,24 @@ REQUIRED_COVERED = frozenset({
     "components/cyberdeck/src/apps/network/cyberdeck_netdiag_tcp_adapter.cpp",
     "components/cyberdeck/src/apps/network/cyberdeck_netdiag_https_adapter.cpp",
     "components/cyberdeck/src/apps/control/cyberdeck_control_protocol.cpp",
+    "components/cyberdeck/src/apps/portal/cyberdeck_portal_policy.cpp",
+    "components/cyberdeck/src/apps/portal/cyberdeck_portal_fs.cpp",
+    "components/cyberdeck/src/apps/portal/cyberdeck_portal_names.cpp",
+    "components/cyberdeck/src/apps/portal/cyberdeck_portal_fat.cpp",
+    "components/cyberdeck/src/apps/portal/cyberdeck_portal_mdelete.cpp",
+    "components/cyberdeck/src/apps/portal/cyberdeck_portal_upload.cpp",
+    "components/cyberdeck/src/apps/portal/cyberdeck_portal_handoff.cpp",
+    "components/cyberdeck/src/apps/portal/cyberdeck_portal_launch_adapter.cpp",
+    "components/cyberdeck/src/apps/portal/cyberdeck_portal_input_fence.cpp",
+    "components/cyberdeck/src/apps/portal/cyberdeck_portal_click_gate.cpp",
+    "components/cyberdeck/src/apps/serial/cyberdeck_serial_keyboard.cpp",
+    "components/cyberdeck/src/apps/control/cyberdeck_control_input.cpp",
+    "components/cyberdeck/src/apps/wifi/cyberdeck_wifi_survey_export_lifecycle.cpp",
+    "components/cyberdeck/src/apps/wifi/cyberdeck_wifi_state_listener_registry.cpp",
+    "components/cyberdeck/src/apps/wifi/cyberdeck_wifi_stop_lifecycle.cpp",
+    "components/cyberdeck/src/apps/wifi/cyberdeck_wifi_start_runner.cpp",
+    "components/cyberdeck/src/apps/runtime/cyberdeck_deinit_coordinator.cpp",
+    "components/cyberdeck/src/apps/runtime/cyberdeck_ui_failure_ack.cpp",
     "components/cyberdeck/src/apps/image/cyberdeck_image_bmp.cpp",
     "components/cyberdeck/src/apps/image/cyberdeck_image_fit.cpp",
     "components/cyberdeck/src/apps/image/cyberdeck_image_decode.cpp",
@@ -270,6 +295,43 @@ def test_netdiag_app_is_required_covered_and_not_allowlisted() -> None:
         assert NETDIAG_APP in output, output
 
 
+def test_required_covered_matches_the_guard_contract() -> None:
+    """TEST-COV-015: the guard's required set and the reviewed set are identical.
+
+    The guard is the CI gate; this module is its independent review pin. A TU
+    added to only one side stays invisible to the other, so keep them in lockstep.
+    """
+    guard_required = set(_GUARD_SOURCE["REQUIRED_COVERED"])
+    reviewed = set(REQUIRED_COVERED)
+    assert guard_required == reviewed, (
+        "guard REQUIRED_COVERED drifted from the reviewed set: "
+        f"missing_in_guard={sorted(reviewed - guard_required)} "
+        f"missing_in_review={sorted(guard_required - reviewed)}")
+
+
+def test_start_runner_survives_an_allowlist_attempt() -> None:
+    """TEST-COV-016: the host-linked Wi-Fi start runner is demanded by the gate.
+
+    Allowlisting the TU hides it from `production - covered`; the explicit
+    REQUIRED_COVERED entry keeps the gate fail-closed for it.
+    """
+    assert (ROOT / WIFI_START_RUNNER).is_file(), f"{WIFI_START_RUNNER} must exist"
+    assert WIFI_START_RUNNER not in ALLOWLIST
+    assert WIFI_START_RUNNER not in FORBIDDEN_ALLOWLIST
+    assert WIFI_START_RUNNER in production_sources(ROOT, SOURCE_ROOT), \
+        f"{WIFI_START_RUNNER} must be discovered by the production source scan"
+    with tempfile.TemporaryDirectory() as tmp:
+        allowlist = dict(REVIEWED_ALLOWLIST)
+        allowlist[WIFI_START_RUNNER] = "allowlist attempt must not hide the runner"
+        root, source, report = make_fixture(Path(tmp), allowlist)
+        write_report(report, [ELIGIBLE, *(REQUIRED_COVERED - {WIFI_START_RUNNER})])
+        code, output = run_guard(root, source, report, allowlist)
+        assert code == 1, \
+            f"an allowlisted start runner must still be required: {output}"
+        assert "production TUs missing from gcovr JSON" in output, output
+        assert WIFI_START_RUNNER in output, output
+
+
 def test_usb_audio_exception_is_exactly_the_hardware_tu() -> None:
     """TEST-COV-013: the user-authorized USB exception covers one exact TU.
 
@@ -408,6 +470,11 @@ def allowlist_counterfactual_scenarios() -> None:
     test_allowlisting_the_covered_usb_serializer_is_rejected()
 
 
+def required_covered_scenarios() -> None:
+    test_required_covered_matches_the_guard_contract()
+    test_start_runner_survives_an_allowlist_attempt()
+
+
 def main() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
@@ -448,6 +515,7 @@ def main() -> None:
         assert run_with_forbidden_allowlist(root, source, report, forbidden) == 1
     allowlist_membership_scenarios()
     allowlist_counterfactual_scenarios()
+    required_covered_scenarios()
     print("coverage scope guard tests passed")
 
 

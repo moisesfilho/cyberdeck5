@@ -20,6 +20,7 @@ struct ip_snapshot {
 static_assert(sizeof(ip_snapshot) <= 128, "Wi-Fi event snapshot must stay bounded");
 
 enum class action_kind { none, persist, start_sntp, notify_ui, lost_ip };
+enum class admission_result { accepted, unavailable, stale, duplicate, full };
 struct action { action_kind kind; ip_snapshot snapshot; };
 
 /* Wipes an action, including the password embedded in its snapshot. */
@@ -31,6 +32,7 @@ public:
     bool initialize();
     bool initialized() const;
     void on_connected(std::uint64_t token, const char *ssid);
+    admission_result admit_got_ip(const got_ip_event_data &event_data, const connection_config &config);
     bool on_got_ip(const got_ip_event_data &event_data, const connection_config &config);
     void on_lost_ip(std::uint64_t token, const char *ssid);
     bool retry_pending();

@@ -1,6 +1,7 @@
 #include "apps/ota/cyberdeck_ota.h"
 
 #include "apps/wifi/wifi_mgr.h"
+#include "platform/storage/cyberdeck_sd_io_coordinator.h"
 #include "esp_lvgl_port_dsi_diag.h"
 #include "esp_lcd_dpi_diagnostics.h"
 #include "esp_app_desc.h"
@@ -56,6 +57,27 @@ std::atomic<bool> s_diag_ui_active{false};
 std::atomic<uint32_t> s_diag_ui_refreshes{0};
 std::atomic<uint32_t> s_diag_ui_us{0};
 httpd_handle_t s_http = nullptr;
+std::mutex s_http_mutex;
+/* Portal handoff fence: cleared only by verified restoration. */
+std::atomic<bool> s_portal_fenced{false};
+std::atomic<bool> s_portal_quiesce_verified{false};
+/* Sticky unknown listener state (httpd_stop failed / handler still in flight). */
+std::atomic<bool> s_sticky_fault{false};
+/* Handlers currently executing; quiesce waits for it to reach zero. */
+std::atomic<unsigned> s_active_handlers{0};
+/* A rollback/restart path is in flight: success can never be claimed. */
+std::atomic<bool> s_reboot_path_active{false};
+
+struct handler_guard {
+    handler_guard() { s_active_handlers.fetch_add(1, std::memory_order_acq_rel); }
+    ~handler_guard() { s_active_handlers.fetch_sub(1, std::memory_order_release); }
+    handler_guard(const handler_guard &) = delete;
+    handler_guard &operator=(const handler_guard &) = delete;
+};
+
+bool portal_fenced() {
+    return s_portal_fenced.load(std::memory_order_acquire);
+}
 constexpr size_t k_diag_seconds = 96;
 struct diag_second {
     uint32_t bridge_underruns = 0;
@@ -307,6 +329,8 @@ void clear_approved_package() {
 }
 
 esp_err_t challenge(httpd_req_t *req) {
+    handler_guard guard;
+    if (portal_fenced()) { reply(req, "503 Service Unavailable", "{\"error\":\"unavailable\"}"); return ESP_OK; }
     if (!local_peer(req)) { reply(req, "403 Forbidden", "{}"); return ESP_OK; }
     char result[80];
     bool ready = false;
@@ -328,6 +352,8 @@ esp_err_t challenge(httpd_req_t *req) {
 }
 
 esp_err_t status_handler(httpd_req_t *req) {
+    handler_guard guard;
+    if (portal_fenced()) { reply(req, "503 Service Unavailable", "{\"error\":\"unavailable\"}"); return ESP_OK; }
     if (!local_peer(req)) { reply(req, "403 Forbidden", "{}"); return ESP_OK; }
     const auto current = status();
     constexpr const char *names[] = {"idle", "awaiting_confirmation", "approved_upload",
@@ -358,6 +384,7 @@ void activation_task(void *) {
         return;
     }
     vTaskDelay(pdMS_TO_TICKS(1500));
+    s_reboot_path_active.store(true, std::memory_order_release);
     esp_restart();
 }
 
@@ -369,6 +396,8 @@ void activate() {
 }
 
 esp_err_t prepare(httpd_req_t *req) {
+    handler_guard guard;
+    if (portal_fenced()) { reply(req, "503 Service Unavailable", "{\"error\":\"unavailable\"}"); return ESP_OK; }
     if (!local_peer(req)) { reply(req, "403 Forbidden", "{}"); return ESP_OK; }
     package_request package{};
     if (req->content_len != 0 || !read_package_headers(req, package) || package.mode[0] != '0') {
@@ -412,6 +441,8 @@ esp_err_t prepare(httpd_req_t *req) {
 }
 
 esp_err_t upload(httpd_req_t *req) {
+    handler_guard guard;
+    if (portal_fenced()) { reply(req, "503 Service Unavailable", "{\"error\":\"unavailable\"}"); return ESP_OK; }
     if (!local_peer(req)) { reply(req, "403 Forbidden", "{}"); return ESP_OK; }
     package_request package{};
     if (!read_package_headers(req, package) || req->content_len != static_cast<int>(package.size)) {
@@ -626,11 +657,19 @@ esp_err_t reject_pending_boot() {
     const esp_err_t read = esp_ota_get_state_partition(running, &state);
     if (read != ESP_OK) return read;
     if (state != ESP_OTA_IMG_PENDING_VERIFY) return ESP_OK;
+    s_reboot_path_active.store(true, std::memory_order_release);
     return esp_ota_mark_app_invalid_rollback_and_reboot();
 }
 
 esp_err_t start() {
+    if (s_portal_fenced.load(std::memory_order_acquire)) return ESP_ERR_INVALID_STATE;
+    if (s_sticky_fault.load(std::memory_order_acquire)) return ESP_FAIL;
     if (load_key() != ESP_OK) return ESP_FAIL;
+    std::lock_guard<std::mutex> http_lock(s_http_mutex);
+    if (s_portal_fenced.load(std::memory_order_acquire) ||
+        s_sticky_fault.load(std::memory_order_acquire))
+        return ESP_ERR_INVALID_STATE;
+    if (s_http != nullptr) return ESP_OK;
     s_stopping.store(false);
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     config.server_port = 8080;
@@ -647,19 +686,99 @@ esp_err_t start() {
     };
     for (const auto &route : routes) {
         if (httpd_register_uri_handler(s_http, &route) == ESP_OK) continue;
-        (void)httpd_stop(s_http);
-        s_http = nullptr;
+        /* A failed rollback of a partial registration leaves an unknown
+         * listener: never pretend it closed, keep the socket out of service and
+         * raise the sticky fault. */
+        const esp_err_t stop_error = httpd_stop(s_http);
+        if (stop_error == ESP_OK) {
+            s_http = nullptr;
+        } else {
+            s_sticky_fault.store(true, std::memory_order_release);
+        }
         return ESP_FAIL;
     }
     return ESP_OK;
 }
 
 esp_err_t stop(unsigned) {
+    std::lock_guard<std::mutex> http_lock(s_http_mutex);
+    /* Normal OFF path: keeps aborting an upload through s_stopping. */
     s_stopping.store(true);
     if (s_http == nullptr) return ESP_OK;
     const esp_err_t error = httpd_stop(s_http);
     if (error == ESP_OK) s_http = nullptr;
     return error;
+}
+
+esp_err_t quiesce_for_portal(unsigned timeout_ms) {
+    /* Fence first: no new challenge/prepare/status/upload is admitted even if
+     * the wait below times out. */
+    s_portal_quiesce_verified.store(false, std::memory_order_release);
+    s_portal_fenced.store(true, std::memory_order_release);
+    if (s_sticky_fault.load(std::memory_order_acquire)) return ESP_FAIL;
+    if (s_reboot_path_active.load(std::memory_order_acquire)) return ESP_ERR_INVALID_STATE;
+
+    const TickType_t started = xTaskGetTickCount();
+    const TickType_t budget = pdMS_TO_TICKS(timeout_ms);
+    for (;;) {
+        bool uploading = false;
+        {
+            std::lock_guard<std::mutex> lock(s_mutex);
+            uploading = s_phase == phase::receiving || s_phase == phase::activating;
+        }
+        if (s_reboot_path_active.load(std::memory_order_acquire)) return ESP_ERR_INVALID_STATE;
+        if (!uploading && s_active_handlers.load(std::memory_order_acquire) == 0) break;
+        /* Never cancels the upload/flash: s_stopping is untouched. */
+        if ((xTaskGetTickCount() - started) >= budget) return ESP_ERR_TIMEOUT;
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+
+    std::lock_guard<std::mutex> http_lock(s_http_mutex);
+    if (s_http == nullptr) {
+        if (s_active_handlers.load(std::memory_order_acquire) != 0) return ESP_FAIL;
+        s_portal_quiesce_verified.store(true, std::memory_order_release);
+        return ESP_OK;
+    }
+    const esp_err_t error = httpd_stop(s_http);
+    if (error != ESP_OK) {
+        s_sticky_fault.store(true, std::memory_order_release);
+        return ESP_FAIL;
+    }
+    s_http = nullptr;
+    /* Verified absence: pointer null and no handler still executing. */
+    if (s_active_handlers.load(std::memory_order_acquire) != 0) {
+        s_sticky_fault.store(true, std::memory_order_release);
+        return ESP_FAIL;
+    }
+    s_portal_quiesce_verified.store(true, std::memory_order_release);
+    return ESP_OK;
+}
+
+esp_err_t resume_after_portal() {
+    if (!s_portal_fenced.load(std::memory_order_acquire))
+        return ESP_ERR_INVALID_STATE;
+    std::lock_guard<std::mutex> http_lock(s_http_mutex);
+    if (!s_portal_fenced.load(std::memory_order_acquire) ||
+        !s_portal_quiesce_verified.load(std::memory_order_acquire) ||
+        s_http != nullptr || s_sticky_fault.load(std::memory_order_acquire) ||
+        s_reboot_path_active.load(std::memory_order_acquire) ||
+        s_active_handlers.load(std::memory_order_acquire) != 0 ||
+        !cyberdeck_sd_io::global_normal_access_ready())
+        return ESP_ERR_INVALID_STATE;
+    {
+        std::lock_guard<std::mutex> lock(s_mutex);
+        if (s_phase != phase::idle && s_phase != phase::failed)
+            return ESP_ERR_INVALID_STATE;
+        s_nonce.fill(0);
+        s_nonce_deadline = 0;
+        s_approved_nonce.fill(0);
+        s_approved_sha.fill(0);
+        s_approved_version[0] = '\0';
+        s_confirmation_deadline = 0;
+    }
+    s_portal_quiesce_verified.store(false, std::memory_order_release);
+    s_portal_fenced.store(false, std::memory_order_release);
+    return ESP_OK;
 }
 
 } // namespace cyberdeck_ota

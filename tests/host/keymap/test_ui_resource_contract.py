@@ -115,7 +115,7 @@ FAIL_CLOSED_PHASES = (
 def main() -> int:
     source = UI.read_text(encoding="utf-8")
     init = function_body(source, "extern \"C\" esp_err_t cyberdeck_ui_init(")
-    cleanup = function_body(source, "void destroy_ui_resource_handles(")
+    cleanup = function_body(source, "bool destroy_ui_resource_handles(")
     music_create_calls = re.findall(r"s_music_view\.create\(([^,]+),", source)
     require(music_create_calls == ["s_menu", "s_menu"],
             "music view must be layered inside the shell content area")
@@ -176,20 +176,25 @@ def main() -> int:
 
     # TEST-HOST-LVGL-02: quiesce producers and unregister callbacks before
     # deleting LVGL timers/queues, so late work cannot target freed objects.
-    require_before(cleanup, "s_keyboard_dispatch.stop();",
-                   "cyberdeck_apps::service_ports::wifi_set_state_callback(nullptr, nullptr);",
-                   "keyboard input must quiesce before Wi-Fi callback removal")
-    require_before(cleanup,
-                   "cyberdeck_apps::service_ports::wifi_set_state_callback(nullptr, nullptr);",
-                   "lv_timer_del(s_clock_timer)",
-                   "Wi-Fi callbacks must be unregistered before timer deletion")
+    # W: fail-closed PRIMEIRO — sem ACK do listener Wi-Fi, nada e destruido.
+    removal = "cyberdeck_apps::service_ports::wifi_remove_state_callback_bounded(on_wifi_state, nullptr, 0)"
+    require_before(cleanup, removal, "s_keyboard_dispatch.stop();",
+                   "bounded Wi-Fi removal must precede every producer teardown")
+    require_before(cleanup, removal, "cyberdeck_cat_worker_teardown();",
+                   "bounded Wi-Fi removal must precede worker teardown")
+    require_before(cleanup, removal, "lv_timer_del(s_clock_timer)",
+                   "Wi-Fi callbacks must be unregistered before any timer deletion")
+    require_before(cleanup, "return false;", "s_keyboard_dispatch.stop();",
+                   "a missing ACK must return false before any teardown")
+    require_before(cleanup, "return false;", "lv_timer_del(s_clock_timer)",
+                   "a missing ACK must return false before any timer deletion")
     require_before(cleanup, "s_ble_observer = nullptr;",
                    "vQueueDelete(s_ble_event_queue)",
                    "BLE observer must be unregistered before its event queue is deleted")
     require("cyberdeck_cat_worker_teardown();" in cleanup,
             "late cat results must be quiesced during UI teardown")
-    require(cleanup.count("wifi_set_state_callback(nullptr, nullptr)") == 1,
-            "Wi-Fi state callback must be unregistered exactly once per cleanup pass")
+    require(cleanup.count("wifi_remove_state_callback_bounded(on_wifi_state, nullptr, 0)") == 1,
+            "Wi-Fi state callback must be removed (bounded/ACK) exactly once per cleanup pass")
     declared_timers = set(re.findall(r"lv_timer_t\s*\*\s*(s_[a-z_]+_timer)\s*=", source))
     deleted_timers = re.findall(r"lv_timer_del\((s_[a-z_]+_timer)\)", cleanup)
     require(declared_timers == set(deleted_timers) and len(deleted_timers) == len(declared_timers) and
@@ -209,6 +214,15 @@ def main() -> int:
                 f"app-lifetime survey export resource {resource} must survive UI cleanup/reinit")
     require("s_wifi_survey_export_queue == nullptr || s_wifi_survey_export_results == nullptr" in init,
             "partial export queue initialization fails closed without destroying reusable resources")
+    # The done semaphore is app-lifetime and created once: a fail-closed guard
+    # that reads it must never run before the creation, or the first init
+    # returns ESP_ERR_NO_MEM and the UI never starts.
+    done_create = init.find("s_wifi_survey_export_done = xSemaphoreCreateBinary()")
+    require(done_create >= 0, "init must create the survey export done semaphore")
+    for match in re.finditer(r"s_wifi_survey_export_done\s*==\s*nullptr", init):
+        if "return ESP_ERR_NO_MEM" in init[match.start():match.start() + 160]:
+            require(match.start() > done_create,
+                    "the survey export done semaphore must be created before any fail-closed guard reads it")
 
     require("s_keyboard_dispatch.start(on_keyboard_event, nullptr)" in init,
             "init must start the keyboard dispatcher")
@@ -226,20 +240,168 @@ def main() -> int:
         if branch is None:
             continue
         offset, body = branch
-        require("return ESP_ERR_NO_MEM" in body,
-                f"the {phase} phase must fail closed with ESP_ERR_NO_MEM")
-        if must_unwind:
-            require("destroy_ui_resource_handles()" in body,
-                    f"the {phase} phase must destroy the resources it already "
-                    "acquired before returning")
+        # A0 (NEG-CLICK-DEINIT-A0-01..15): falha sob o display lock NAO destroi,
+        # nao faz join/free e nao espera: apenas fecha o ingresso sticky.
+        require("return ui_init_failed(" in body,
+                f"the {phase} phase must fail closed through ui_init_failed()")
+        require("destroy_ui_resource_handles()" not in body,
+                f"the {phase} phase must NOT destroy resources under the display lock")
+        require("ESP_ERR_NO_MEM" in body or "ESP_ERR_INVALID_STATE" in body,
+                f"the {phase} phase must keep the typed error")
+        _ = must_unwind
         offsets.append(offset)
     require(len(offsets) == len(FAIL_CLOSED_PHASES),
             "every acquisition phase must be enumerated exactly once")
     require(all(left < right for left, right in zip(offsets, offsets[1:])),
             "the fail-closed phases must follow the acquisition order")
-    require(init.count("return ESP_ERR_NO_MEM") == len(FAIL_CLOSED_PHASES),
-            "init must keep exactly one fail-closed exit per phase, with no "
-            "unaccounted extra exit")
+    require(init.count("return ui_init_failed(") >= len(FAIL_CLOSED_PHASES) - 1,
+            "every fail-closed exit must go through ui_init_failed()")
+    require("return ESP_ERR_NO_MEM" not in init and "return ESP_ERR_INVALID_STATE" not in init,
+            "init must not keep raw error exits outside ui_init_failed()")
+    require("destroy_ui_resource_handles()" not in init and "lv_timer_del(" not in init and
+            "vQueueDelete(" not in init and "vSemaphoreDelete(" not in init and
+            "s_keyboard_dispatch.stop(" not in init and "esp_restart" not in init,
+            "A0: init failure must never destroy/join/stop or reset under the display lock")
+    # ---- A0 (NEG-CLICK-DEINIT-A0-01..15): ingresso sticky e app_main ----
+    helper = function_body(source, "esp_err_t ui_init_failed(esp_err_t error) {")
+    require("s_ui_init_failed = true" in helper and "s_ui_ready = false" in helper and
+            "destroy_ui_resource_handles(" not in helper and "xTaskCreate" not in helper,
+            "A0: ui_init_failed must only publish the sticky flag and keep the partial UI")
+    ingress = function_body(source, "bool ui_ingress_open() {")
+    require("s_ui_ready" in ingress and "s_ui_init_failed" in ingress,
+            "A0: ui_ingress_open must gate ready AND the sticky failure flag")
+    for entry in ("void on_keyboard_event(const char *text", "void ota_decision_button(",
+                  "void process_ble_events(lv_timer_t *) {", "void process_battery_protection(lv_timer_t *) {",
+                  "void process_music_status(lv_timer_t *) {", "void process_image_status(lv_timer_t *) {",
+                  "void update_clock(lv_timer_t *) {", "void process_wifi_state(lv_timer_t *) {",
+                  "void process_wifi_scan(lv_timer_t *) {", "void process_wifi_survey(lv_timer_t *) {",
+                  "void process_wifi_audit(lv_timer_t *) {", "void process_terminal_output(lv_timer_t *) {",
+                  "void process_ssh_events(lv_timer_t *) {", "void process_ota_confirmation(lv_timer_t *) {"):
+        body = function_body(source, entry)
+        require("ui_ingress_open()" in body,
+                f"A0: {entry} must close its ingress when init failed")
+    # Worker callbacks that touch LVGL/partial views are async ingress too.
+    for entry in ("void on_completion_result(cyberdeck_completion_worker::result &completed",
+                  "void on_cat_result(const char *output"):
+        body = function_body(source, entry)
+        require("ui_ingress_open()" in body,
+                f"A0: {entry} must reject a late worker callback after init failure")
+    require("if (!ui_ingress_open())" in function_body(source, "void on_keyboard_event(const char *text"),
+            "A0: keyboard ingress must return before touching partial views")
+    app_main = (ROOT / "main/app_main.cpp").read_text(encoding="utf-8")
+    init_err = app_main[app_main.index("err = cyberdeck_ui_init();"):]
+    init_err = init_err[:init_err.index("screenshot_server_set_display_port")]
+    require("bsp_display_unlock();" in init_err and init_err.count("bsp_display_unlock();") == 1,
+            "A0-13: app_main must unlock exactly once on the ui_init error path")
+    require("return;" in init_err and "ESP_ERROR_CHECK(err)" not in init_err,
+            "A0-13: app_main must return without ESP_ERROR_CHECK/reset on ui_init failure")
+    require("imu_reader_stop();" not in init_err,
+            "A0: imu_reader_stop calls iot_sensor_stop/delete (waits) and must NOT run "
+            "under the display lock; split/timer-only under lock and sensor stop after unlock")
+    stop_helper = function_body(app_main, "static void stop_sensor_after_ui_failure(void) {")
+    imu = (ROOT / "components/cyberdeck/src/platform/sensors/imu_reader.cpp").read_text(encoding="utf-8")
+    imu_stop = function_body(imu, 'extern "C" void imu_reader_stop(void)')
+    require("imu_reader_stop();" not in stop_helper or "lv_timer_del" not in imu_stop,
+            "A0: the post-unlock sensor helper must not call imu_reader_stop while it still "
+            "calls lv_timer_del (LVGL requires the display lock); split the sensor stop")
+    gate = (ROOT / "components/cyberdeck/src/apps/portal/cyberdeck_portal_click_gate.cpp").read_text(encoding="utf-8")
+    arm_body = function_body(gate, "gate::arm_result gate::arm(")
+    require("try_lock" in arm_body or "try_to_lock" in arm_body,
+            "A0: close_admission uses gate.arm(0) under the display lock; the gate mutex "
+            "acquisition must be non-blocking (try_lock/try_to_lock), never lock_guard")
+    resume_body = function_body(gate, "gate::resume_result gate::resume(")
+    require("fenced_" in resume_body,
+            "A0: a fenced click gate must not be rearmed by a later serial resume")
+    require("cyberdeck_ui_deinit(" not in app_main,
+            "A0-15: cyberdeck_ui_deinit stays without a caller")
+    click_close = ("pause_for_serial_stop(0", "quiesce_for_shutdown(0", "s_ui_click_ingress_closed")
+    require(any(marker in helper for marker in click_close),
+            "A0: synthetic click/touch admission must close sticky without wait in ui_init_failed")
+    require("close_admission_nowait()" in helper,
+            "A0: ui_init_failed must use the nowait fence helper, not the blocking arm path")
+    injector = (ROOT / "components/cyberdeck/src/platform/display/cyberdeck_serial_click_injector.cpp").read_text(encoding="utf-8")
+    close_nowait = function_body(injector, "void close_admission_nowait() {")
+    require("fence_nowait()" in close_nowait and "arm(" not in close_nowait,
+            "A0: close_admission_nowait must only publish the sticky atomic fence and never take the gate mutex")
+    # Synthetic in-flight delivery is not A0-reachable: the serial bridge is the
+    # only producer of synthetic clicks (ui.click/ui.tap -> click_at ->
+    # schedule_click), and app_main returns on a ui_init failure BEFORE
+    # cyberdeck_system_apps_start(), which is the only path that starts that
+    # bridge. Therefore no synthetic click can be scheduled or in flight when
+    # the fence is published. A post-fence recheck in send_clicked_async would
+    # be defense-in-depth for a future early bridge start, classified A1, not
+    # an A0 requirement.
+    require("click_at(" in injector,
+            "A0: synthetic click entry must stay in the injector (click_at)")
+    bridge = (ROOT / "components/cyberdeck/src/apps/serial/cyberdeck_serial_bridge.cpp").read_text(encoding="utf-8")
+    require("click_at(" in bridge,
+            "A0: the serial bridge must be the synthetic click producer (ui.click/ui.tap)")
+    ports = (ROOT / "components/cyberdeck/src/apps/system/cyberdeck_service_ports.cpp").read_text(encoding="utf-8")
+    require("bridge_start()" in ports,
+            "A0: the serial bridge must start through the service port")
+    ui_init_at = app_main.index("err = cyberdeck_ui_init();")
+    services_at = app_main.index("cyberdeck_system_apps_start();")
+    require(ui_init_at < services_at,
+            "A0: cyberdeck_ui_init must run before services start")
+    ui_failure = app_main[ui_init_at:services_at]
+    require("return;" in ui_failure,
+            "A0: the ui_init failure path must return before cyberdeck_system_apps_start, "
+            "so the serial bridge (only synthetic click producer) never starts")
+    # Physical touch handlers must also stop after a partial init; normal UI
+    # (ui_ingress_open true) remains unchanged.
+    for entry in ("void focused(lv_event_t *event)", "void virtual_keyboard_changed(lv_event_t *event)",
+                  "void terminal_insert(lv_event_t *event)", "void terminal_changed(lv_event_t *)",
+                  "void terminal_key(lv_event_t *event)"):
+        body = function_body(source, entry)
+        require("ui_ingress_open()" in body,
+                f"A0: physical touch handler {entry} must reject after init failure")
+    # The header music action is wired before later init failures (12-timer
+    # creation and terminal/editor creation). After a failure the header stays
+    # visible, so a physical tap reaches music_indicator_action; it must not
+    # execute a command against the preserved partial UI.
+    music_action = function_body(source, "void music_indicator_action(void *) {")
+    require("ui_ingress_open()" in music_action,
+            "A0: the header music action is registered before later init failures and can be "
+            "tapped physically on the preserved partial UI; it must reject on ui_ingress_open")
+    require(music_action.index("ui_ingress_open()") < music_action.index("portal_input_allowed(")
+            < music_action.index('execute_line("music")'),
+            "A0: the header music guard must precede the portal check and execute_line")
+    # terminal_geometry_changed is a LV_EVENT_SIZE_CHANGED callback on the
+    # preserved terminal surface; it must stay a pure repaint through the
+    # null-first render_terminal, and s_terminal is only assigned after the last
+    # fail-closed exit, so a late size event on a partial surface cannot touch UI.
+    geometry = function_body(source, "void terminal_geometry_changed(lv_event_t *) {")
+    require("render_terminal();" in geometry and "s_" not in geometry,
+            "A0: terminal_geometry_changed must only repaint through render_terminal")
+    render = function_body(source, "void render_terminal() {")
+    require(render.lstrip().startswith("if (!s_terminal)"),
+            "A0: render_terminal must reject before touching UI when s_terminal is null")
+    terminal_assign = init.index("s_terminal = s_terminal_view.textarea();")
+    require(init.rfind("return ui_init_failed(") < terminal_assign,
+            "A0: s_terminal must be assigned only after the last fail-closed exit, so a "
+            "size-changed geometry callback on a partial surface cannot touch UI")
+    terminal_view = (ROOT / "components/cyberdeck/src/platform/display/cyberdeck_terminal_view.cpp").read_text(encoding="utf-8")
+    require("lv_obj_add_event_cb(s_surface, geometry_changed_cb, LV_EVENT_SIZE_CHANGED" in terminal_view,
+            "A0: terminal geometry ingress must stay the LV_EVENT_SIZE_CHANGED surface callback")
+    imu_start = function_body(imu, 'extern "C" esp_err_t imu_reader_start(')
+    require("imu_reader_stop();" not in imu_start,
+            "A0: imu_reader_start failure path runs under display lock and must not call the "
+            "compatibility imu_reader_stop (sensor stop can wait); use the LVGL-only phase")
+    require("imu_reader_stop_lvgl();" in imu_start,
+            "A0: imu_reader_start failure path must still delete its LVGL timer via the "
+            "LVGL-only phase")
+    imu_error = app_main[app_main.index("err = imu_reader_start(display);"):]
+    imu_error = imu_error.split("err = cyberdeck_ui_init();", 1)[0]
+    require(imu_error.count("bsp_display_unlock()") == 1,
+            "A0: the imu_reader_start error path must unlock the display exactly once")
+    require("imu_reader_stop_sensor();" in imu_error and "imu_reader_stop();" not in imu_error,
+            "A0: the imu_reader_start error path must stop only the sensor phase after unlock, "
+            "never the LVGL phase or the compatibility stop")
+    require("ESP_ERROR_CHECK(err);" in imu_error,
+            "A0: the imu_reader_start reset is deliberately preserved (outside the ui_init "
+            "no-reset exception) and must not change silently")
+    require("cyberdeck_ui_deinit(" not in source.split("extern \"C\" void cyberdeck_ui_deinit", 1)[0],
+            "A0-15: no init/failure path may call cyberdeck_ui_deinit")
     require(cleanup.index("begin_teardown(s_shell_view_context)")
             < cleanup.index("window_manager.deinit()"),
             "cleanup must tear the shell surface down before releasing the "

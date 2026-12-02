@@ -431,7 +431,7 @@ cyberdeck_apps::manifest image_usage_manifest()
     cyberdeck_apps::manifest item{};
     item.id = "cyberdeck.image_viewer";
     item.name = "Image viewer";
-    item.version = "1.0.3";
+    item.version = "1.0.4";
     item.description = "Foreground image viewer (BMP, JPEG, PNG)";
     item.type = cyberdeck_apps::app_type::foreground;
     item.commands[0] = "image";
@@ -439,6 +439,20 @@ cyberdeck_apps::manifest image_usage_manifest()
     item.command_help_entries[0] = {
         "image <path>",
         "path: absolute .bmp/.jpg/.jpeg/.png inside the virtual namespace; a single relative operand resolves from the shell cwd, including / and any real SD directory; left/right browses the same directory; Esc closes\n"};
+    return item;
+}
+
+cyberdeck_apps::manifest portal_usage_manifest()
+{
+    cyberdeck_apps::manifest item{};
+    item.id = "cyberdeck.portal";
+    item.name = "SD card portal";
+    item.version = "1.0.0";
+    item.description = "Exclusive SD card access from the local network";
+    item.type = cyberdeck_apps::app_type::service;
+    item.commands[0] = "portal";
+    item.command_count = 1;
+    item.command_help_entries[0] = {"portal", "Open the exclusive SD card portal; close it on the Tab5\n"};
     return item;
 }
 
@@ -1011,6 +1025,25 @@ int main()
         check_no_side_effects(h, "TEST-HELP-APP-USAGE-MUSIC: no platform side effects");
     }
 
+    {
+        fake_host h;
+        help_manifest_app portal(portal_usage_manifest());
+        check(h.apps.register_application(portal), "portal help manifest registers");
+        session s(h);
+        submit(s, "portal help");
+        const std::string expected =
+            "/$ portal help\n"
+            "portal [app]\n"
+            "  SD card portal (cyberdeck.portal) version 1.0.0\n"
+            "  Exclusive SD card access from the local network\n"
+            "  usage: portal\n"
+            "  Open the exclusive SD card portal; close it on the Tab5\n";
+        check_eq(h.output, expected, "portal help shows its manifest without activation");
+        check(portal.executions == 0 && h.apps.state("cyberdeck.portal") == cyberdeck_apps::app_state::registered,
+              "portal help does not activate the portal");
+        check_no_side_effects(h, "portal help has no SD side effects");
+    }
+
     /* --- TEST-IMG-HELP-02: `image help` reveals the approved usage and keeps
      * the application idle (no execution, no start). */
     {
@@ -1023,7 +1056,7 @@ int main()
         const std::string expected =
             "/$ image help\n"
             "image [app]\n"
-            "  Image viewer (cyberdeck.image_viewer) version 1.0.3\n"
+            "  Image viewer (cyberdeck.image_viewer) version 1.0.4\n"
             "  Foreground image viewer (BMP, JPEG, PNG)\n"
             "  usage: image <path>\n"
             "  path: absolute .bmp/.jpg/.jpeg/.png inside the virtual namespace; a single relative operand resolves from the shell cwd, including / and any real SD directory; left/right browses the same directory; Esc closes\n";
@@ -1102,6 +1135,7 @@ int main()
         help_manifest_app editor(editor_usage_manifest());
         help_manifest_app netdiag(netdiag_usage_manifest());
         help_manifest_app music(music_usage_manifest());
+        help_manifest_app portal(portal_usage_manifest());
         help_manifest_app image_viewer(image_usage_manifest());
         help_manifest_app wifi_console(wifi_console_usage_manifest());
         help_manifest_app ssh_console(ssh_console_usage_manifest());
@@ -1113,14 +1147,14 @@ int main()
             &event_log,         &shell_app,        &wifi,
             &serial,            &ssh,              &screenshot,       &usb_audio,
             &bluetooth,         &time_sync,        &ota,             &demo,
-            &editor,            &netdiag,          &music,          &image_viewer,
+             &editor,            &netdiag,          &music,          &portal,          &image_viewer,
             &wifi_console,      &ssh_console,      &bluetooth_console,
             &battery_console,   &screen_console,   &event_log_console};
         for (cyberdeck_apps::application *app : registered)
             check(h.apps.register_application(*app),
                   "TEST-HELP-APP-INVENTORY: inventory application registers");
-        check(h.apps.size() == 21,
-               "TEST-HELP-APP-INVENTORY: registers all 21 compiled-in applications");
+        check(h.apps.size() == 22,
+               "TEST-HELP-APP-INVENTORY: registers all 22 compiled-in applications");
 
         std::size_t command_bearing = 0;
         std::size_t commandless_services = 0;
@@ -1143,10 +1177,10 @@ int main()
                 ++commandless_services;
             }
         }
-        check(command_bearing == 11,
-              "TEST-HELP-APP-INVENTORY: exactly 11 applications are command-bearing");
+        check(command_bearing == 12,
+               "TEST-HELP-APP-INVENTORY: exactly 12 applications are command-bearing");
         check(bearing_ids == std::vector<std::string>{"cyberdeck.demo", "cyberdeck.editor", "cyberdeck.netdiag",
-                                                      "cyberdeck.music", "cyberdeck.image_viewer",
+                                                       "cyberdeck.music", "cyberdeck.portal", "cyberdeck.image_viewer",
                                                       "cyberdeck.wifi.shell",
                                                       "cyberdeck.ssh.shell", "cyberdeck.bluetooth.shell",
                                                       "cyberdeck.battery.shell", "cyberdeck.screen.shell",
@@ -1168,6 +1202,8 @@ int main()
             "netdiag [app]\n"
             "  start compiled application\n"
             "music [app]\n"
+            "  start compiled application\n"
+            "portal [app]\n"
             "  start compiled application\n"
             "image [app]\n"
             "  start compiled application\n"

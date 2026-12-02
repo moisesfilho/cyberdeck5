@@ -305,7 +305,16 @@ ssh_client_generation_t ssh_generation();
 }  // namespace service_ports
 }  // namespace cyberdeck_apps
 
+/* The extracted seam runs the production UI guard `ui_ingress_open()`, which is
+ * a UI-local static predicate (s_ui_ready && !s_ui_init_failed).  The snippet
+ * does not lift those UI globals, so model the predicate with a controllable
+ * flag: the guard stays compiled and the closed/open paths are both testable. */
+static bool g_ui_ingress_open = true;
+bool ui_ingress_open();
+
 __SEAM__
+
+bool ui_ingress_open() { return g_ui_ingress_open; }
 
 struct test_queue {
     std::vector<ssh_ui_event> slots;
@@ -1296,8 +1305,28 @@ static void req04_only_the_explicit_flush_disarms_the_composer()
     assert(s_output.empty());
 }
 
+/* The production timer guard runs before any queue read: a closed UI ingress
+ * (sticky init failure) must leave the queue untouched and process nothing;
+ * reopening drains exactly once. */
+static void req00_closed_ingress_does_not_drain_the_queue()
+{
+    begin_session(11);
+    g_ui_ingress_open = true;
+    send(11, "hello");
+    assert(queued() == 1);
+    g_ui_ingress_open = false;
+    drain();
+    assert(queued() == 1);
+    assert(s_output.empty());
+    g_ui_ingress_open = true;
+    drain();
+    assert(queued() == 0);
+    assert(s_output == "hello");
+}
+
 int main()
 {
+    req00_closed_ingress_does_not_drain_the_queue();
     req01_ansi_prompt_is_lossless();
     control_pending_tail_swallows_parameters();
     req02_gap_before_parameter_tail_is_signalled();

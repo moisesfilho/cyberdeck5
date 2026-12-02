@@ -39,7 +39,7 @@ def main() -> int:
     failures: list[str] = []
     start = body(APP, "bool application::start()")
     init = body(UI, 'extern "C" esp_err_t cyberdeck_ui_init(void)')
-    teardown = body(UI, "void destroy_ui_resource_handles()")
+    teardown = body(UI, "bool destroy_ui_resource_handles()")
     result = body(UI, "void on_cat_result(")
     worker_task = body(WORKER, "void cat_worker_task(void *)")
     worker_start = body(WORKER, "bool cyberdeck_cat_worker_start(")
@@ -53,7 +53,7 @@ def main() -> int:
             "TEST-LVGL-01: UI must own a periodic LVGL output timer", failures)
     require("s_terminal_output_dirty = true;" in init,
             "TEST-LVGL-01: init must defer the first prompt as dirty output", failures)
-    require("if (s_terminal_output_dirty) render_terminal();" in UI,
+    require("if (s_terminal_output_dirty) render_terminal();" in " ".join(UI.split()),
             "TEST-LVGL-01: dirty output must render from the LVGL timer", failures)
 
     # TEST-LVGL-02: accepted async work wakes the port once; failed scheduling

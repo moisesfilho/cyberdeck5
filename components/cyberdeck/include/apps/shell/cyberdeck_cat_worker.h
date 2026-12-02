@@ -36,3 +36,8 @@ bool cyberdeck_cat_worker_enqueue(const char *cwd, const char *command);
 void cyberdeck_cat_worker_teardown(void);
 /* Permanent poweroff fence; timeout retains all potentially live resources. */
 bool cyberdeck_cat_worker_quiesce(unsigned timeout_ms);
+/* Portal-only pause: fence new requests, join the worker without force-delete.
+ * Resume merely reopens admission after the normal SD gate is healthy;
+ * the UI owner must call cyberdeck_cat_worker_start again afterwards. */
+bool cyberdeck_cat_worker_pause_for_portal(unsigned timeout_ms);
+bool cyberdeck_cat_worker_resume_after_portal();

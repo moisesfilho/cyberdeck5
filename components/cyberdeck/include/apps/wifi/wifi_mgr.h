@@ -32,6 +32,26 @@ esp_err_t wifi_mgr_hosted_transport_prepare(void);
  * fail-safe: resources are retained and the manager is quarantined. */
 esp_err_t wifi_mgr_stop(uint32_t timeout_ms);
 
+/* Internal orchestrator hook (portal handoff), never exposed by HTTP/serial/UI.
+ * Fences new SD writes/producers until an explicitly proved resume, drains the Wi-Fi
+ * persistence producer/persist/retry queues with their ACKs under the existing
+ * event lock and returns ESP_OK only with no pending work, no armed retry and
+ * no association/IP change. It never calls wifi_mgr_stop, never tears down the
+ * radio/Hosted and never erases saved credentials; a timeout/network change
+ * fails closed (ESP_ERR_TIMEOUT/ESP_ERR_INVALID_STATE) and the caller must not
+ * grant ACTIVE. */
+esp_err_t wifi_mgr_quiesce_sd_for_portal(unsigned timeout_ms);
+/* Called only after portal HTTP has stopped and the normal SD gate reopened.
+ * Never opens the SD gate, stops the radio or discards an accepted save. */
+esp_err_t wifi_mgr_resume_sd_after_portal(unsigned timeout_ms);
+bool wifi_mgr_portal_sd_fenced(void);
+/* True only after a clean handoff drain: wifi-owned SD writes must fail. */
+bool wifi_mgr_portal_sd_writes_closed(void);
+/* True while a new external wifi-owned SD write must be refused: after the
+ * fence (only the in-flight persistence sink is exempt) or after a clean drain. */
+bool wifi_mgr_portal_external_sd_writes_blocked(void);
+bool wifi_mgr_portal_network_changed(void);
+
 #define WIFI_MGR_MAX_STATE_LISTENERS 4
 
 /* Registra o observador do estado (adiciona listener). O callback recebe um snapshot e pode ser
@@ -39,6 +59,13 @@ esp_err_t wifi_mgr_stop(uint32_t timeout_ms);
  * chamador. */
 esp_err_t wifi_mgr_add_state_callback(wifi_state_cb_t cb, void *ctx);
 esp_err_t wifi_mgr_remove_state_callback(wifi_state_cb_t cb, void *ctx);
+/* Remocao BOUNDED com ACK explicito (NEG-WIFI-CB-QUIESCE): sucesso garante que
+ * o listener nao esta registrado e que nenhum callback seu esta em voo (o
+ * dispatcher invoca sob o mesmo mutex).  Timeout => ESP_ERR_TIMEOUT e o
+ * listener permanece registrado (sem ACK falso).  Chamada reentrante do proprio
+ * callback => ESP_ERR_INVALID_STATE (evita autodeadlock).  Ausente => ESP_OK
+ * (idempotente).  Nao usar sob o display lock. */
+esp_err_t wifi_mgr_remove_state_callback_bounded(wifi_state_cb_t cb, void *ctx, uint32_t timeout_ms);
 
 /* Compatibilidade: registra observador do estado. */
 esp_err_t wifi_mgr_set_state_callback(wifi_state_cb_t cb, void *ctx);

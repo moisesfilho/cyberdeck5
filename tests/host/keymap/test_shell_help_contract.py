@@ -40,6 +40,7 @@ DEMO_APP = ROOT / "components/cyberdeck/src/apps/demo/cyberdeck_demo_app.cpp"
 EDITOR_APP = ROOT / "components/cyberdeck/src/apps/editor/cyberdeck_editor_app.cpp"
 NETDIAG_APP = ROOT / "components/cyberdeck/src/apps/network/cyberdeck_netdiag_app.cpp"
 IMAGE_APP = ROOT / "components/cyberdeck/src/apps/image/cyberdeck_image_app.cpp"
+PORTAL_APP = ROOT / "components/cyberdeck/src/apps/portal/cyberdeck_portal_app.cpp"
 WIFI_CONSOLE_APP = ROOT / "components/cyberdeck/include/apps/wifi/cyberdeck_wifi_console_app.h"
 SSH_CONSOLE_APP = ROOT / "components/cyberdeck/include/apps/ssh/cyberdeck_ssh_console_app.h"
 BLUETOOTH_CONSOLE_APP = ROOT / "components/cyberdeck/include/apps/bluetooth/cyberdeck_bluetooth_console_app.h"
@@ -193,7 +194,13 @@ EXPECTED_APPS = (
     {"symbol": "&cyberdeck_music::global_application()", "source": "music",
      "id": "cyberdeck.music", "name": "Music", "description": "Foreground local MP3 player",
      "type": "foreground", "commands": ("music",), "command": "", "usage": MUSIC_USAGE,
-     "owns_console": False, "commands_require_active_foreground": True},
+      "owns_console": False, "commands_require_active_foreground": True},
+    {"symbol": "&cyberdeck_portal::global_application()", "source": "portal",
+     "id": "cyberdeck.portal", "name": "SD card portal",
+     "description": "Exclusive SD card access from the local network",
+     "type": "service", "commands": ("portal",), "command": "",
+     "usage": (("portal", "Open the exclusive SD card portal; close it on the Tab5\n"),),
+     "owns_console": False},
     {"symbol": "&cyberdeck_image::global_application()", "source": "image_viewer",
      "id": "cyberdeck.image_viewer", "name": "Image viewer",
      "description": "Foreground image viewer (BMP, JPEG, PNG)",
@@ -231,7 +238,7 @@ EXPECTED_APPS = (
      "owns_console": False},
 )
 
-COMMAND_BEARING_COUNT = 11
+COMMAND_BEARING_COUNT = 12
 COMMANDLESS_SERVICE_COUNT = 9
 CONSOLE_OWNER_COUNT = 1
 
@@ -239,6 +246,7 @@ FIXTURE_USAGE_FUNCTIONS = {
     "editor": "editor_usage_manifest",
     "netdiag": "netdiag_usage_manifest",
     "music": "music_usage_manifest",
+    "portal": "portal_usage_manifest",
     "image_viewer": "image_usage_manifest",
     "wifi_console": "wifi_console_usage_manifest",
     "ssh_console": "ssh_console_usage_manifest",
@@ -969,6 +977,7 @@ def main() -> int:
         "editor": EDITOR_APP.read_text(encoding="utf-8"),
         "netdiag": NETDIAG_APP.read_text(encoding="utf-8"),
         "music": (ROOT / "components/cyberdeck/src/apps/music/cyberdeck_music_app.cpp").read_text(encoding="utf-8"),
+        "portal": PORTAL_APP.read_text(encoding="utf-8"),
         "image_viewer": IMAGE_APP.read_text(encoding="utf-8"),
         "wifi_console": WIFI_CONSOLE_APP.read_text(encoding="utf-8"),
         "ssh_console": SSH_CONSOLE_APP.read_text(encoding="utf-8"),
@@ -1100,7 +1109,7 @@ def main() -> int:
         require(len(fixture_symbols) == len(EXPECTED_APPS),
                 f"the fixture inventory must register {len(EXPECTED_APPS)} applications")
         require(fixture_symbols[-COMMAND_BEARING_COUNT:] ==
-                ("&demo", "&editor", "&netdiag", "&music", "&image_viewer", "&wifi_console", "&ssh_console",
+                ("&demo", "&editor", "&netdiag", "&music", "&portal", "&image_viewer", "&wifi_console", "&ssh_console",
                  "&bluetooth_console", "&battery_console", "&screen_console", "&event_log_console"),
                 "the fixture inventory must register the command-bearing apps in production order")
         for app in EXPECTED_APPS:

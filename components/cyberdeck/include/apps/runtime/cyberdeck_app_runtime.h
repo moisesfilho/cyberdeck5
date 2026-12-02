@@ -16,7 +16,7 @@
 
 namespace cyberdeck_apps {
 
-constexpr std::size_t k_max_applications = 21;
+constexpr std::size_t k_max_applications = 22;
 constexpr std::size_t k_max_dependencies = 4;
 constexpr std::size_t k_max_resources = 8;
 constexpr std::size_t k_max_capabilities = 8;

@@ -50,6 +50,17 @@ struct listing_ops {
     dirent *(*read_directory)(void *context, DIR *directory) = nullptr;
     int (*close_directory)(void *context, DIR *directory) = nullptr;
     bool (*is_regular_file)(void *context, std::string_view path) = nullptr;
+    /* Optional stronger probe: 1 = regular, 0 = not regular/skip, -1 = the
+     * probe's close() failed and the descriptor state is unknown.  Only -1 is
+     * an ownership hazard; when null, `is_regular_file` is used (its close
+     * failure is invisible, so production always supplies this probe). */
+    int (*probe_regular_file)(void *context, std::string_view path) = nullptr;
+    /* Optional close-uncertainty channel, invoked before list_images() returns
+     * false when close_directory()/probe_regular_file() could not prove the
+     * descriptor/stream closed. The caller must fail closed for the rest of the
+     * boot (the image app marks its sticky owner-unsafe flag). */
+    void *uncertain_close_context = nullptr;
+    void (*uncertain_close)(void *context) = nullptr;
     /* Optional cooperative cancellation, polled once per directory entry (and
      * once before opening the stream).  A cancelled scan closes the stream and
      * reports failure instead of walking a slow or huge directory to the end,

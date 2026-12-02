@@ -185,6 +185,59 @@ def test_fixed_gmt_and_invalid_clock_fallback(source):
           "persisted log output must use the deterministic timestamp shape")
 
 
+def test_sd_mount_is_fenced_by_the_sd_coordinator(source):
+    mount = between(source, "bool ensure_sd_mounted()", "void populate_record")
+    check("cyberdeck_sd_io::global_fenced()" in mount,
+          "the logger must consult the SD coordinator fence before mounting")
+    check(mount.index("global_fenced()") < mount.index("bsp_sdcard_mount()"),
+          "the fence must be checked before any bsp_sdcard_mount call")
+    check("return false;" in mount, "a fenced logger must fail closed without mounting")
+    check("bsp_sdcard_get_handle()" not in mount[:mount.index("global_fenced()")],
+          "no SD access may happen before the fence check")
+
+
+def test_text_projection_reads_are_fenced(source):
+    size_fn = between(source, "extern \"C\" size_t event_log_text_size", "extern \"C\" esp_err_t event_log_text_read")
+    read_fn = between(source, "extern \"C\" esp_err_t event_log_text_read", "extern \"C\" esp_err_t event_log_quiesce")
+    check("text_sd_access_fenced()" in size_fn,
+          "text size must consult the SD fence")
+    check(size_fn.index("text_sd_access_fenced()") < size_fn.index("stat(path"),
+          "the fence must be checked before the first stat in text size")
+    check(size_fn.count("text_sd_access_fenced()") >= 2,
+          "text size must recheck the fence after admission")
+    check(size_fn.rindex("text_sd_access_fenced()") > size_fn.index("xSemaphoreTake(s_text_mutex"),
+          "the text size recheck must happen after taking the coordination mutex")
+    check(size_fn.rindex("text_sd_access_fenced()") < size_fn.index("stat(path"),
+          "the text size recheck must precede the first stat")
+    check("text_sd_access_fenced()" in read_fn,
+          "text read must consult the SD fence")
+    check(read_fn.index("text_sd_access_fenced()") < read_fn.index("open_text_snapshot("),
+          "the fence must be checked before opening the text snapshot")
+    check(read_fn.count("text_sd_access_fenced()") >= 2,
+          "text read must recheck the fence after admission")
+    check(read_fn.rindex("text_sd_access_fenced()") > read_fn.index("xSemaphoreTake(s_text_mutex"),
+          "the text read recheck must happen after taking the coordination mutex")
+    check(read_fn.rindex("text_sd_access_fenced()") < read_fn.index("open_text_snapshot("),
+          "the text read recheck must precede open_text_snapshot")
+    check("ESP_ERR_INVALID_STATE" in read_fn, "a fenced text read must fail closed")
+
+
+def test_quiesce_proves_workers_closed(source):
+    tail = between(source, "if (s_stop_requested.load(std::memory_order_acquire))",
+                   "int log_vprintf")
+    check("fflush(file) != 0 || fsync(fileno(file)) != 0" in tail,
+          "log_task must flush/fsync before signalling completion")
+    check(tail.index("fclose(file)") < tail.index("s_log_complete.store(true"),
+          "log_task must close the file before reporting completion")
+    quiesce = between(source, "extern \"C\" esp_err_t event_log_quiesce", "\n}")
+    check("readers_drained && workers_drained" in quiesce,
+          "quiesce must wait for readers and workers before CLOSED")
+    check("Lifecycle::CLOSED" in quiesce, "quiesce must publish CLOSED")
+    check(quiesce.index("s_stop_requested.store(true") <
+              quiesce.index("compare_exchange_strong(expected, Lifecycle::CLOSED"),
+          "quiesce must request the stop before publishing CLOSED")
+
+
 def main():
     source = SOURCE.read_text(encoding="utf-8")
     tests = [test_record_contract, test_checksum_and_slot_model,
@@ -192,7 +245,10 @@ def main():
              test_recovery_and_durability_contract,
              test_durable_queue_is_bounded_and_projection_is_best_effort,
              test_durable_ack_timeout_has_single_token_ownership,
-             test_fixed_gmt_and_invalid_clock_fallback]
+             test_fixed_gmt_and_invalid_clock_fallback,
+             test_sd_mount_is_fenced_by_the_sd_coordinator,
+             test_text_projection_reads_are_fenced,
+             test_quiesce_proves_workers_closed]
     failures = []
     for test in tests:
         try:
@@ -201,7 +257,10 @@ def main():
                                      test_recovery_and_durability_contract,
                                      test_durable_queue_is_bounded_and_projection_is_best_effort,
                                      test_durable_ack_timeout_has_single_token_ownership,
-                                     test_fixed_gmt_and_invalid_clock_fallback) else test()
+                                     test_fixed_gmt_and_invalid_clock_fallback,
+                                     test_sd_mount_is_fenced_by_the_sd_coordinator,
+                                     test_text_projection_reads_are_fenced,
+                                     test_quiesce_proves_workers_closed) else test()
         except (ContractFailure, ValueError, IndexError) as exc:
             failures.append(f"{test.__name__}: {exc}")
     if failures:

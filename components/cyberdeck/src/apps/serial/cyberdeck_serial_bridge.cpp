@@ -1,7 +1,10 @@
 #include "apps/serial/cyberdeck_serial_bridge.h"
-#include "apps/serial/cyberdeck_ui_dump_serializer.h"
-#include "apps/music/cyberdeck_music_player.h"
 #include "apps/music/cyberdeck_music_model.h"
+#include "apps/music/cyberdeck_music_player.h"
+#include "apps/serial/cyberdeck_serial_keyboard.h"
+#include "apps/serial/cyberdeck_ui_dump_serializer.h"
+#include "platform/display/cyberdeck_keyboard_token.h"
+#include "platform/display/cyberdeck_serial_click_injector.h"
 
 #include "apps/screenshot/screenshot_bmp.h"
 
@@ -12,39 +15,39 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <utility>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
+#include <utility>
 
 #if defined(ESP_PLATFORM) && !defined(O_NOFOLLOW)
 #error "fs.write no ESP exige O_NOFOLLOW do VFS"
 #endif
 
 #ifdef ESP_PLATFORM
-#include "apps/ota/cyberdeck_ota.h"
 #include "apps/control/cyberdeck_control_server.h"
 #include "apps/music/cyberdeck_music_app.h"
-#include "platform/logging/event_log.h"
-#include "platform/storage/cyberdeck_sd_io_coordinator.h"
+#include "apps/ota/cyberdeck_ota.h"
+#include "apps/system/cyberdeck_recovery.h"
+#include "apps/wifi/wifi_mgr.h"
 #include "bsp/esp-bsp.h"
 #include "driver/usb_serial_jtag.h"
 #include "driver/usb_serial_jtag_vfs.h"
 #include "esp_app_desc.h"
-#include "esp_log.h"
 #include "esp_heap_caps.h"
+#include "esp_log.h"
 #include "esp_system.h"
 #include "esp_timer.h"
-#include "apps/wifi/wifi_mgr.h"
-#include "apps/system/cyberdeck_recovery.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "lvgl.h"
-#include "platform/display/cyberdeck_ui.h"
 #include "platform/display/cyberdeck_lvgl_dispatch.h"
+#include "platform/display/cyberdeck_ui.h"
 #include "platform/display/screen_off.h"
+#include "platform/logging/event_log.h"
+#include "platform/storage/cyberdeck_sd_io_coordinator.h"
 #include <cstdarg>
 #endif
 
@@ -71,19 +74,21 @@ namespace {
 /* JSON puro (sem cJSON): recursive descent sobre buffer limitado.     */
 /* ================================================================== */
 
-inline bool is_ws(char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r'; }
+inline bool is_ws(char c) {
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r';
+}
 
-inline bool is_ctrl(char c)
-{
+inline bool is_ctrl(char c) {
     const auto u = static_cast<unsigned char>(c);
     return u < 0x20 || u == 0x7F;
 }
 
-inline bool is_digit(char c) { return c >= '0' && c <= '9'; }
+inline bool is_digit(char c) {
+    return c >= '0' && c <= '9';
+}
 
 /* UTF-8 estrito: devolve bytes consumidos ou 0 se invalido. */
-std::size_t utf8_len(unsigned char c)
-{
+std::size_t utf8_len(unsigned char c) {
     if (c < 0x80) {
         return 1;
     }
@@ -99,8 +104,7 @@ std::size_t utf8_len(unsigned char c)
     return 0;
 }
 
-bool valid_utf8_at(const char *data, std::size_t len, std::size_t pos, std::size_t &out_consumed)
-{
+bool valid_utf8_at(const char *data, std::size_t len, std::size_t pos, std::size_t &out_consumed) {
     if (pos >= len) {
         return false;
     }
@@ -145,8 +149,7 @@ bool valid_utf8_at(const char *data, std::size_t len, std::size_t pos, std::size
     return true;
 }
 
-bool valid_utf8(const char *data, std::size_t len)
-{
+bool valid_utf8(const char *data, std::size_t len) {
     std::size_t pos = 0;
     while (pos < len) {
         std::size_t consumed = 0;
@@ -166,8 +169,7 @@ struct json_field {
     std::string raw; /* literal cru do valor (strings mantem as aspas) */
 };
 
-bool parse_string_raw(const char *data, std::size_t len, std::size_t &pos, std::string &out)
-{
+bool parse_string_raw(const char *data, std::size_t len, std::size_t &pos, std::string &out) {
     if (pos >= len || data[pos] != '"') {
         return false;
     }
@@ -289,8 +291,7 @@ bool parse_string_raw(const char *data, std::size_t len, std::size_t &pos, std::
     return false; /* string sem fechamento */
 }
 
-bool parse_number(const char *data, std::size_t len, std::size_t &pos, std::string &out)
-{
+bool parse_number(const char *data, std::size_t len, std::size_t &pos, std::string &out) {
     const std::size_t start = pos;
     if (pos < len && data[pos] == '-') {
         ++pos;
@@ -342,8 +343,7 @@ bool parse_number(const char *data, std::size_t len, std::size_t &pos, std::stri
  *                  is_number_literal rejeita, logo null nunca e lido como
  *                  numero).
  * `out` e preenchido integralmente em cada sucesso. */
-bool parse_value(const char *data, std::size_t len, std::size_t &pos, json_field &out)
-{
+bool parse_value(const char *data, std::size_t len, std::size_t &pos, json_field &out) {
     while (pos < len && is_ws(data[pos])) {
         ++pos;
     }
@@ -436,8 +436,7 @@ bool parse_value(const char *data, std::size_t len, std::size_t &pos, json_field
 /* Parseia o objeto de topo e extrai apenas os campos `wanted`
  * (preenchidos na mesma ordem). Exige consumo completo (trailing so ws). */
 bool parse_document(const char *data, std::size_t len, const std::vector<std::string> &wanted,
-                    std::vector<json_field> &out)
-{
+                    std::vector<json_field> &out) {
     if (wanted.size() != out.size()) {
         return false;
     }
@@ -505,8 +504,7 @@ bool parse_document(const char *data, std::size_t len, const std::vector<std::st
 /* Envelopes e helpers JSON                                           */
 /* ================================================================== */
 
-void append_json_string(std::string &out, const std::string &s)
-{
+void append_json_string(std::string &out, const std::string &s) {
     static const char *hex = "0123456789abcdef";
     out.push_back('"');
     for (char c : s) {
@@ -525,8 +523,7 @@ void append_json_string(std::string &out, const std::string &s)
     out.push_back('"');
 }
 
-std::string error_name(dispatch_error err)
-{
+std::string error_name(dispatch_error err) {
     switch (err) {
     case dispatch_error::none:
         return "none";
@@ -552,17 +549,18 @@ std::string error_name(dispatch_error err)
         return "io_error";
     case dispatch_error::screen_off:
         return "screen_off";
+    case dispatch_error::fenced:
+        return "fenced";
     case dispatch_error::player_not_running:
         return "player_not_running";
     }
     return "internal";
 }
 
-const std::vector<std::string> k_request_fields = {"rid",   "type", "text",     "x",      "y",
-                                                    "target", "symbol", "path", "data_b64", "size", "cursor", "limit"};
+const std::vector<std::string> k_request_fields = {"rid",    "type", "text",     "x",    "y",      "target",
+                                                   "symbol", "path", "data_b64", "size", "cursor", "limit"};
 
-bool get_field(const std::vector<json_field> &fields, const std::string &name, json_field &out)
-{
+bool get_field(const std::vector<json_field> &fields, const std::string &name, json_field &out) {
     for (std::size_t i = 0; i < k_request_fields.size() && i < fields.size(); ++i) {
         if (k_request_fields[i] == name) {
             out = fields[i];
@@ -572,8 +570,7 @@ bool get_field(const std::vector<json_field> &fields, const std::string &name, j
     return false;
 }
 
-bool is_number_literal(const json_field &f)
-{
+bool is_number_literal(const json_field &f) {
     return f.k == json_field::kind::number && !f.raw.empty() &&
            (is_digit(f.raw[0]) || (f.raw[0] == '-' && f.raw.size() > 1 && is_digit(f.raw[1])));
 }
@@ -582,10 +579,11 @@ bool is_number_literal(const json_field &f)
 /* BMP local (espelha screenshot_bmp.cpp; nenhum reference de funcao externa)  */
 /* ================================================================== */
 
-std::size_t bmp_stride_local(std::size_t width) { return (width * 3u + 3u) & ~(std::size_t)3u; }
+std::size_t bmp_stride_local(std::size_t width) {
+    return (width * 3u + 3u) & ~(std::size_t)3u;
+}
 
-void rgb565_to_bgr888_local(std::uint16_t px, std::uint8_t out3[3])
-{
+void rgb565_to_bgr888_local(std::uint16_t px, std::uint8_t out3[3]) {
     const auto r5 = static_cast<std::uint8_t>((px >> 11) & 0x1F);
     const auto g6 = static_cast<std::uint8_t>((px >> 5) & 0x3F);
     const auto b5 = static_cast<std::uint8_t>(px & 0x1F);
@@ -596,8 +594,7 @@ void rgb565_to_bgr888_local(std::uint16_t px, std::uint8_t out3[3])
 
 /* Mesmo layout de screenshot_bmp_fill_header, preenchido localmente para nao
  * depender do objeto. */
-void fill_header_local(screenshot_bmp_header_t *hdr, int width, int height)
-{
+void fill_header_local(screenshot_bmp_header_t *hdr, int width, int height) {
     std::memset(hdr, 0, sizeof(*hdr));
     const std::size_t total = screen_bmp_size(width, height);
     const std::size_t stride = bmp_stride_local(static_cast<std::size_t>(width));
@@ -626,8 +623,7 @@ struct screen_session {
 screen_session g_screen;
 
 /* ssid limitado a 32 bytes sem cortar UTF-8 no meio. */
-std::string truncate_utf8_ssid(std::string s)
-{
+std::string truncate_utf8_ssid(std::string s) {
     if (s.size() <= 32) {
         return s;
     }
@@ -655,8 +651,7 @@ device_result device_exec(const request &req, const std::vector<json_field> &fie
 /* Parse / envelopes (API publica)                                    */
 /* ================================================================== */
 
-bool parse_ndjson_line(const char *data, std::size_t len, request &out, dispatch_error &err)
-{
+bool parse_ndjson_line(const char *data, std::size_t len, request &out, dispatch_error &err) {
     out = request{};
     if (data == nullptr || len == 0) {
         err = dispatch_error::invalid_json;
@@ -710,11 +705,13 @@ bool parse_ndjson_line(const char *data, std::size_t len, request &out, dispatch
     }
     out.type = type_f.s;
 
-    static const char *const k_known[] = {"ping",       "ui.echo",     "ui.clear",  "ui.click",  "ui.tap",
-                                          "ui.type",    "ui.dump",     "term.dump", "screen.shot", "screen.dump", "sys.info",
-                                           "wifi.status", "wifi.scan",  "events.read", "fs.write", "sys.safe_mode.clear",
-                                             "screen.status", "screen.wake", "music.diagnostics", "music.trace",
-                                              "music.status", "music.scan", "ui.escape", "ota.key", "control.key"};
+    static const char *const k_known[] = {"ping",          "ui.echo",     "ui.clear",          "ui.click",
+                                          "ui.tap",        "ui.type",     "ui.dump",           "term.dump",
+                                          "screen.shot",   "screen.dump", "sys.info",          "wifi.status",
+                                          "wifi.scan",     "events.read", "fs.write",          "sys.safe_mode.clear",
+                                          "screen.status", "screen.wake", "music.diagnostics", "music.trace",
+                                          "music.status",  "music.scan",  "ui.escape",         "ota.key",
+                                          "control.key"};
     bool known = false;
     for (const char *k : k_known) {
         if (out.type == k) {
@@ -730,8 +727,7 @@ bool parse_ndjson_line(const char *data, std::size_t len, request &out, dispatch
     return true;
 }
 
-std::string build_envelope(const response &r)
-{
+std::string build_envelope(const response &r) {
     std::string out;
     out.reserve(64);
     out += "{\"rid\":";
@@ -750,8 +746,7 @@ std::string build_envelope(const response &r)
     return out;
 }
 
-std::string build_error_envelope(const std::string &rid, dispatch_error err, const std::string &detail)
-{
+std::string build_error_envelope(const std::string &rid, dispatch_error err, const std::string &detail) {
     response r;
     r.rid = rid;
     r.ok = false;
@@ -764,8 +759,7 @@ std::string build_error_envelope(const std::string &rid, dispatch_error err, con
 /* sys.info / wifi (API publica)                                       */
 /* ================================================================== */
 
-std::string sys_info_to_json(const SysInfo &info)
-{
+std::string sys_info_to_json(const SysInfo &info) {
     std::string out;
     out.reserve(128);
     out += "{\"fw_version\":";
@@ -806,25 +800,31 @@ std::string sys_info_to_json(const SysInfo &info)
     return out;
 }
 
-bool sys_info_from_json(const std::string &json, SysInfo &out)
-{
-    static const std::vector<std::string> wanted = {"fw_version", "idf_version", "chip", "free_heap", "uptime",
-                                                    "internal_free", "internal_largest", "dma_free", "dma_largest",
-                                                     "psram_free", "internal_min_free", "dma_min_free",
-                                                     "psram_min_free", "serial_stack_high_water_bytes"};
+bool sys_info_from_json(const std::string &json, SysInfo &out) {
+    static const std::vector<std::string> wanted = {"fw_version",
+                                                    "idf_version",
+                                                    "chip",
+                                                    "free_heap",
+                                                    "uptime",
+                                                    "internal_free",
+                                                    "internal_largest",
+                                                    "dma_free",
+                                                    "dma_largest",
+                                                    "psram_free",
+                                                    "internal_min_free",
+                                                    "dma_min_free",
+                                                    "psram_min_free",
+                                                    "serial_stack_high_water_bytes"};
     std::vector<json_field> fields(wanted.size());
-    static const std::vector<std::string> legacy_wanted = {"fw_version", "idf_version", "chip", "free_heap",
-                                                           "uptime"};
+    static const std::vector<std::string> legacy_wanted = {"fw_version", "idf_version", "chip", "free_heap", "uptime"};
     std::vector<json_field> legacy_fields(legacy_wanted.size());
     if (!parse_document(json.data(), json.size(), wanted, fields) &&
         !parse_document(json.data(), json.size(), legacy_wanted, legacy_fields)) {
         return false;
     }
     const bool parsed_extended = fields[0].k != json_field::kind::absent;
-    const bool has_memory_fields = fields[5].k != json_field::kind::absent ||
-                                   fields[6].k != json_field::kind::absent ||
-                                   fields[7].k != json_field::kind::absent ||
-                                   fields[8].k != json_field::kind::absent ||
+    const bool has_memory_fields = fields[5].k != json_field::kind::absent || fields[6].k != json_field::kind::absent ||
+                                   fields[7].k != json_field::kind::absent || fields[8].k != json_field::kind::absent ||
                                    fields[9].k != json_field::kind::absent;
     if (!parsed_extended) {
         std::copy(legacy_fields.begin(), legacy_fields.end(), fields.begin());
@@ -867,18 +867,22 @@ bool sys_info_from_json(const std::string &json, SysInfo &out)
         out.psram_free = 0;
     }
     out.internal_min_free = fields[10].k == json_field::kind::absent
-                                ? 0 : static_cast<std::uint32_t>(std::strtoul(fields[10].raw.c_str(), nullptr, 10));
+                                ? 0
+                                : static_cast<std::uint32_t>(std::strtoul(fields[10].raw.c_str(), nullptr, 10));
     out.dma_min_free = fields[11].k == json_field::kind::absent
-                           ? 0 : static_cast<std::uint32_t>(std::strtoul(fields[11].raw.c_str(), nullptr, 10));
+                           ? 0
+                           : static_cast<std::uint32_t>(std::strtoul(fields[11].raw.c_str(), nullptr, 10));
     out.psram_min_free = fields[12].k == json_field::kind::absent
-                             ? 0 : static_cast<std::uint32_t>(std::strtoul(fields[12].raw.c_str(), nullptr, 10));
-    out.serial_stack_high_water_bytes = fields[13].k == json_field::kind::absent
-                                            ? 0 : static_cast<std::uint32_t>(std::strtoul(fields[13].raw.c_str(), nullptr, 10));
+                             ? 0
+                             : static_cast<std::uint32_t>(std::strtoul(fields[12].raw.c_str(), nullptr, 10));
+    out.serial_stack_high_water_bytes =
+        fields[13].k == json_field::kind::absent
+            ? 0
+            : static_cast<std::uint32_t>(std::strtoul(fields[13].raw.c_str(), nullptr, 10));
     return true;
 }
 
-std::string wifi_scan_to_json(const std::vector<WifiNet> &nets)
-{
+std::string wifi_scan_to_json(const std::vector<WifiNet> &nets) {
     std::string out;
     out += "{\"networks\":[";
     bool first = true;
@@ -899,10 +903,13 @@ std::string wifi_scan_to_json(const std::vector<WifiNet> &nets)
     return out;
 }
 
-std::string music_diagnostics_to_json(const cyberdeck_music::diagnostics_snapshot &stats)
-{
+std::string music_diagnostics_to_json(const cyberdeck_music::diagnostics_snapshot &stats) {
     std::string json = "{\"version\":1,\"read_only\":true";
-#define APPEND_DIAG_FIELD(name) do { json += ",\"" #name "\":"; json += std::to_string(stats.name); } while (false)
+#define APPEND_DIAG_FIELD(name)                                                                                        \
+    do {                                                                                                               \
+        json += ",\"" #name "\":";                                                                                     \
+        json += std::to_string(stats.name);                                                                            \
+    } while (false)
     APPEND_DIAG_FIELD(generation);
     APPEND_DIAG_FIELD(generations_queued);
     APPEND_DIAG_FIELD(generations_started);
@@ -918,15 +925,33 @@ std::string music_diagnostics_to_json(const cyberdeck_music::diagnostics_snapsho
     json += ",\"io\":" + std::to_string(stats.failure_counts[7]) + "}";
     json += ",\"failure_stage\":";
     switch (stats.failure_stage) {
-    case 0: json += "\"none\""; break;
-    case 1: json += "\"open\""; break;
-    case 2: json += "\"id3\""; break;
-    case 3: json += "\"decode\""; break;
-    case 4: json += "\"codec_start\""; break;
-    case 5: json += "\"codec_write\""; break;
-    case 6: json += "\"read\""; break;
-    case 7: json += "\"io\""; break;
-    default: json += "null"; break;
+    case 0:
+        json += "\"none\"";
+        break;
+    case 1:
+        json += "\"open\"";
+        break;
+    case 2:
+        json += "\"id3\"";
+        break;
+    case 3:
+        json += "\"decode\"";
+        break;
+    case 4:
+        json += "\"codec_start\"";
+        break;
+    case 5:
+        json += "\"codec_write\"";
+        break;
+    case 6:
+        json += "\"read\"";
+        break;
+    case 7:
+        json += "\"io\"";
+        break;
+    default:
+        json += "null";
+        break;
     }
     APPEND_DIAG_FIELD(read_calls);
     APPEND_DIAG_FIELD(read_time_us);
@@ -953,8 +978,7 @@ std::string music_diagnostics_to_json(const cyberdeck_music::diagnostics_snapsho
     return json;
 }
 
-std::string music_trace_to_json(const cyberdeck_music::trace_page &page)
-{
+std::string music_trace_to_json(const cyberdeck_music::trace_page &page) {
     std::string json = "{\"version\":1,\"read_only\":true,\"cursor\":";
     json += std::to_string(page.cursor);
     json += ",\"next\":" + std::to_string(page.next);
@@ -962,10 +986,11 @@ std::string music_trace_to_json(const cyberdeck_music::trace_page &page)
     json += ",\"lost\":" + std::to_string(page.lost) + ",\"events\":[";
     const auto count = std::min<std::uint32_t>(page.count, cyberdeck_music::k_trace_page_capacity);
     for (std::uint32_t i = 0; i < count; ++i) {
-        if (i) json.push_back(',');
+        if (i)
+            json.push_back(',');
         const auto &event = page.events[i];
         static constexpr const char *names[] = {"request_start", "request_retire", "sd_read", "decode",
-                                                "codec_start", "output_write", "failure"};
+                                                "codec_start",   "output_write",   "failure"};
         const auto kind = static_cast<std::uint32_t>(event.kind);
         json += "{\"seq\":" + std::to_string(event.sequence);
         json += ",\"time_us\":" + std::to_string(event.timestamp_us);
@@ -979,14 +1004,21 @@ std::string music_trace_to_json(const cyberdeck_music::trace_page &page)
     return json;
 }
 
-std::string music_status_to_json(const cyberdeck_music::snapshot &status, bool queue_scanning)
-{
+std::string music_status_to_json(const cyberdeck_music::snapshot &status, bool queue_scanning) {
     const char *state = "unknown";
     switch (status.state) {
-    case cyberdeck_music::playback_state::stopped: state = "stopped"; break;
-    case cyberdeck_music::playback_state::playing: state = "playing"; break;
-    case cyberdeck_music::playback_state::paused: state = "paused"; break;
-    case cyberdeck_music::playback_state::error: state = "error"; break;
+    case cyberdeck_music::playback_state::stopped:
+        state = "stopped";
+        break;
+    case cyberdeck_music::playback_state::playing:
+        state = "playing";
+        break;
+    case cyberdeck_music::playback_state::paused:
+        state = "paused";
+        break;
+    case cyberdeck_music::playback_state::error:
+        state = "error";
+        break;
     }
     std::string json = "{\"version\":1,\"read_only\":true,\"state\":\"";
     json += state;
@@ -999,8 +1031,7 @@ std::string music_status_to_json(const cyberdeck_music::snapshot &status, bool q
     return json;
 }
 
-std::string music_scan_to_json(const cyberdeck_music::scan_measurements &metrics)
-{
+std::string music_scan_to_json(const cyberdeck_music::scan_measurements &metrics) {
     auto append = [](std::string &json, const char *name, const cyberdeck_music::scan_measurement &item) {
         json += ",\"";
         json += name;
@@ -1029,8 +1060,7 @@ void *s_music_status_context = nullptr;
 void *s_music_scan_context = nullptr;
 #endif
 
-std::string handle_sys_info(const std::string &rid)
-{
+std::string handle_sys_info(const std::string &rid) {
     SysInfo info;
 #ifdef ESP_PLATFORM
     const esp_app_desc_t *app = esp_app_get_description();
@@ -1070,8 +1100,7 @@ std::string handle_sys_info(const std::string &rid)
     return build_envelope(r);
 }
 
-std::string handle_wifi_scan(const std::string &rid, const std::vector<WifiNet> &nets)
-{
+std::string handle_wifi_scan(const std::string &rid, const std::vector<WifiNet> &nets) {
     response r;
     r.rid = rid;
     r.ok = true;
@@ -1083,26 +1112,23 @@ std::string handle_wifi_scan(const std::string &rid, const std::vector<WifiNet> 
 /* Guarda da protecao de tela (screen.status / screen.wake)            */
 /* ================================================================== */
 
-bool ui_command_needs_screen_on(const std::string &type)
-{
+bool ui_command_needs_screen_on(const std::string &type) {
     /* Lista fechada, documentada no header. Um tipo novo que leia/opere a
      * arvore ativa precisa entrar aqui explicitamente (fail-closed apenas
      * para o que esta enumerado; os demais seguem sem estado de tela). */
-    return type == "ui.click" || type == "ui.tap" || type == "ui.type" || type == "ui.clear" ||
-           type == "ui.escape" ||
-           type == "ui.dump" || type == "term.dump" || type == "screen.shot" ||
-           type == "screen.dump";
+    return type == "ui.click" || type == "ui.tap" || type == "ui.type" || type == "ui.clear" || type == "ui.escape" ||
+           type == "ui.dump" || type == "term.dump" || type == "screen.shot" || type == "screen.dump";
 }
 
-std::string screen_status_result(bool off)
-{
+std::string screen_status_result(bool off) {
     return off ? "{\"ok\":true,\"off\":true}" : "{\"ok\":true,\"off\":false}";
 }
 
-bool screen_wake_should_turn_on(bool off) { return off; }
+bool screen_wake_should_turn_on(bool off) {
+    return off;
+}
 
-std::string screen_wake_result(bool woke)
-{
+std::string screen_wake_result(bool woke) {
     return woke ? "{\"ok\":true,\"woke\":true}" : "{\"ok\":true,\"woke\":false}";
 }
 
@@ -1114,8 +1140,7 @@ namespace {
 
 struct crc32_table_gen {
     std::uint32_t t[256];
-    constexpr crc32_table_gen() : t()
-    {
+    constexpr crc32_table_gen() : t() {
         for (std::uint32_t i = 0; i < 256; ++i) {
             std::uint32_t c = i;
             for (int k = 0; k < 8; ++k) {
@@ -1131,33 +1156,28 @@ constexpr crc32_table_gen k_crc_table{};
 } // namespace
 
 #ifndef ESP_PLATFORM
-void set_music_diagnostics_provider_for_test(music_diagnostics_provider provider, void *context)
-{
+void set_music_diagnostics_provider_for_test(music_diagnostics_provider provider, void *context) {
     s_music_diagnostics_provider = provider;
     s_music_diagnostics_context = context;
 }
 
-void set_music_trace_provider_for_test(music_trace_provider provider, void *context)
-{
+void set_music_trace_provider_for_test(music_trace_provider provider, void *context) {
     s_music_trace_provider = provider;
     s_music_diagnostics_context = context;
 }
 
-void set_music_status_provider_for_test(music_status_provider provider, void *context)
-{
+void set_music_status_provider_for_test(music_status_provider provider, void *context) {
     s_music_status_provider = provider;
     s_music_status_context = context;
 }
 
-void set_music_scan_provider_for_test(music_scan_provider provider, void *context)
-{
+void set_music_scan_provider_for_test(music_scan_provider provider, void *context) {
     s_music_scan_provider = provider;
     s_music_scan_context = context;
 }
 #endif
 
-std::uint32_t crc32(const std::uint8_t *data, std::size_t len)
-{
+std::uint32_t crc32(const std::uint8_t *data, std::size_t len) {
     std::uint32_t c = 0xFFFFFFFFu;
     for (std::size_t i = 0; i < len; ++i) {
         c = k_crc_table.t[(c ^ data[i]) & 0xFFu] ^ (c >> 8);
@@ -1165,8 +1185,7 @@ std::uint32_t crc32(const std::uint8_t *data, std::size_t len)
     return c ^ 0xFFFFFFFFu;
 }
 
-std::size_t screen_bmp_size(int width, int height)
-{
+std::size_t screen_bmp_size(int width, int height) {
     if (width <= 0 || height <= 0) {
         return 0;
     }
@@ -1189,9 +1208,7 @@ std::size_t screen_bmp_size(int width, int height)
     return total;
 }
 
-bool screen_chunk_bounds(int height, std::uint32_t chunk_index, std::uint32_t *out_start,
-                         std::uint32_t *out_end)
-{
+bool screen_chunk_bounds(int height, std::uint32_t chunk_index, std::uint32_t *out_start, std::uint32_t *out_end) {
     /* Auxiliar: 256 linhas (k_screen_chunk_bytes/4) por faixa. O dump real
      * pagina por BYTES do BMP (1024), nao por linha. */
     constexpr std::uint32_t k_rows_per_chunk = k_screen_chunk_bytes / 4;
@@ -1208,33 +1225,35 @@ bool screen_chunk_bounds(int height, std::uint32_t chunk_index, std::uint32_t *o
     return true;
 }
 
-bool screen_dump_init(const char *rid, int width, int height, const std::uint16_t *rgb565,
-                      std::size_t pixel_count, std::size_t *out_total_bmp_bytes,
-                      std::uint32_t *out_total_crc, std::uint32_t *out_total_chunks)
-{
+bool screen_dump_init(const char *rid, int width, int height, const std::uint16_t *rgb565, std::size_t pixel_count,
+                      std::size_t *out_total_bmp_bytes, std::uint32_t *out_total_crc, std::uint32_t *out_total_chunks) {
     if (width <= 0) {
-        if (out_total_bmp_bytes != nullptr) *out_total_bmp_bytes = 0;
-        if (out_total_crc != nullptr) *out_total_crc = 0;
-        if (out_total_chunks != nullptr) *out_total_chunks = 0;
+        if (out_total_bmp_bytes != nullptr)
+            *out_total_bmp_bytes = 0;
+        if (out_total_crc != nullptr)
+            *out_total_crc = 0;
+        if (out_total_chunks != nullptr)
+            *out_total_chunks = 0;
         return false;
     }
     if (pixel_count > SIZE_MAX / sizeof(std::uint16_t)) {
-        if (out_total_bmp_bytes != nullptr) *out_total_bmp_bytes = 0;
-        if (out_total_crc != nullptr) *out_total_crc = 0;
-        if (out_total_chunks != nullptr) *out_total_chunks = 0;
+        if (out_total_bmp_bytes != nullptr)
+            *out_total_bmp_bytes = 0;
+        if (out_total_crc != nullptr)
+            *out_total_crc = 0;
+        if (out_total_chunks != nullptr)
+            *out_total_chunks = 0;
         return false;
     }
     const auto row_bytes = static_cast<std::size_t>(width) * sizeof(std::uint16_t);
-    return screen_dump_init_strided(rid, width, height, rgb565, row_bytes,
-                                    pixel_count * sizeof(std::uint16_t), out_total_bmp_bytes,
-                                    out_total_crc, out_total_chunks);
+    return screen_dump_init_strided(rid, width, height, rgb565, row_bytes, pixel_count * sizeof(std::uint16_t),
+                                    out_total_bmp_bytes, out_total_crc, out_total_chunks);
 }
 
 bool screen_dump_init_strided(const char *rid, int width, int height, const std::uint16_t *rgb565,
                               std::size_t source_stride_bytes, std::size_t source_bytes,
                               std::size_t *out_total_bmp_bytes, std::uint32_t *out_total_crc,
-                              std::uint32_t *out_total_chunks)
-{
+                              std::uint32_t *out_total_chunks) {
     if (out_total_bmp_bytes != nullptr) {
         *out_total_bmp_bytes = 0;
     }
@@ -1253,8 +1272,7 @@ bool screen_dump_init_strided(const char *rid, int width, int height, const std:
     }
     const auto row_bytes = static_cast<std::size_t>(width) * sizeof(std::uint16_t);
     const auto preceding_rows = static_cast<std::size_t>(height - 1);
-    if (source_stride_bytes < row_bytes ||
-        preceding_rows > (SIZE_MAX - row_bytes) / source_stride_bytes ||
+    if (source_stride_bytes < row_bytes || preceding_rows > (SIZE_MAX - row_bytes) / source_stride_bytes ||
         source_bytes < preceding_rows * source_stride_bytes + row_bytes) {
         return false;
     }
@@ -1292,8 +1310,8 @@ bool screen_dump_init_strided(const char *rid, int width, int height, const std:
     g_screen.width = width;
     g_screen.height = height;
     g_screen.bmp = std::move(bmp);
-    g_screen.chunks = static_cast<std::uint32_t>((g_screen.bmp.size() + k_screen_chunk_bytes - 1) /
-                                                 k_screen_chunk_bytes);
+    g_screen.chunks =
+        static_cast<std::uint32_t>((g_screen.bmp.size() + k_screen_chunk_bytes - 1) / k_screen_chunk_bytes);
 
     *out_total_bmp_bytes = g_screen.bmp.size();
     *out_total_crc = crc32(g_screen.bmp.data(), g_screen.bmp.size());
@@ -1302,8 +1320,7 @@ bool screen_dump_init_strided(const char *rid, int width, int height, const std:
 }
 
 bool screen_dump_get_chunk(const char *rid, std::uint32_t chunk_index, std::vector<std::uint8_t> &out_bytes,
-                           std::uint32_t &out_crc, bool &out_is_last)
-{
+                           std::uint32_t &out_crc, bool &out_is_last) {
     out_bytes.clear();
     out_crc = 0;
     out_is_last = false;
@@ -1326,8 +1343,7 @@ bool screen_dump_get_chunk(const char *rid, std::uint32_t chunk_index, std::vect
 /* LineAssembler / tolerancia (API publica)                            */
 /* ================================================================== */
 
-void LineAssembler::feed(const char *data, std::size_t len)
-{
+void LineAssembler::feed(const char *data, std::size_t len) {
     if (data == nullptr || len == 0) {
         return;
     }
@@ -1358,8 +1374,7 @@ void LineAssembler::feed(const char *data, std::size_t len)
     }
 }
 
-bool LineAssembler::next_line(std::string &out)
-{
+bool LineAssembler::next_line(std::string &out) {
     if (m_lines.empty()) {
         return false;
     }
@@ -1368,15 +1383,13 @@ bool LineAssembler::next_line(std::string &out)
     return true;
 }
 
-void LineAssembler::reset()
-{
+void LineAssembler::reset() {
     m_buf.clear();
     m_lines.clear();
     m_discarding = false;
 }
 
-bool is_log_line(const std::string &line)
-{
+bool is_log_line(const std::string &line) {
     std::size_t begin = 0;
     while (begin < line.size() && is_ws(line[begin])) {
         ++begin;
@@ -1384,8 +1397,7 @@ bool is_log_line(const std::string &line)
     return begin >= line.size() || line[begin] != '{';
 }
 
-bool extract_envelope(const std::string &line, std::string &envelope)
-{
+bool extract_envelope(const std::string &line, std::string &envelope) {
     std::size_t begin = 0;
     while (begin < line.size() && is_ws(line[begin])) {
         ++begin;
@@ -1421,12 +1433,14 @@ std::atomic<bool> s_sync_initializing{false};
 std::atomic<bool> s_ready_ok{false};
 std::atomic<bool> s_stop_requested{false};
 std::atomic<TaskHandle_t> s_task_handle{nullptr};
+static std::uint64_t s_lifecycle_generation = 0;
+static std::uint64_t s_task_generation = 0;
 enum class lifecycle_state : std::uint8_t { stopped, starting, running, stopping, failed };
 std::atomic<lifecycle_state> s_lifecycle{lifecycle_state::stopped};
 
-bool ensure_lifecycle_sync()
-{
-    if (s_sync_initialized.load(std::memory_order_acquire)) return true;
+bool ensure_lifecycle_sync() {
+    if (s_sync_initialized.load(std::memory_order_acquire))
+        return true;
     bool expected = false;
     if (s_sync_initializing.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
         s_lifecycle_mutex = xSemaphoreCreateMutexStatic(&s_lifecycle_mutex_storage);
@@ -1437,21 +1451,28 @@ bool ensure_lifecycle_sync()
         s_sync_initializing.store(false, std::memory_order_release);
         return ok;
     }
-    while (!s_sync_initialized.load(std::memory_order_acquire) &&
-           s_sync_initializing.load(std::memory_order_acquire)) vTaskDelay(1);
+    while (!s_sync_initialized.load(std::memory_order_acquire) && s_sync_initializing.load(std::memory_order_acquire))
+        vTaskDelay(1);
     return s_sync_initialized.load(std::memory_order_acquire);
 }
 
-bool stop_requested() { return s_stop_requested.load(std::memory_order_acquire); }
-
-void task_finished(lifecycle_state state)
-{
-    s_task_handle.store(nullptr, std::memory_order_release);
-    s_lifecycle.store(state, std::memory_order_release);
+bool stop_requested() {
+    return s_stop_requested.load(std::memory_order_acquire);
 }
 
-void write_raw(const char *data, std::size_t len)
-{
+void task_finished(lifecycle_state state) {
+    if (s_lifecycle_mutex != nullptr)
+        xSemaphoreTake(s_lifecycle_mutex, portMAX_DELAY);
+    /* Publica terminal SO para a geracao da propria task; uma transicao mais
+     * nova (stop/start concorrente) nao e sobrescrita. */
+    if (s_task_generation == s_lifecycle_generation)
+        s_lifecycle.store(state, std::memory_order_release);
+    s_task_handle.store(nullptr, std::memory_order_release);
+    if (s_lifecycle_mutex != nullptr)
+        xSemaphoreGive(s_lifecycle_mutex);
+}
+
+void write_raw(const char *data, std::size_t len) {
     std::size_t off = 0;
     while (off < len && s_frame_mutex != nullptr) {
         const int n = usb_serial_jtag_write_bytes(data + off, len - off, pdMS_TO_TICKS(1000));
@@ -1464,8 +1485,7 @@ void write_raw(const char *data, std::size_t len)
 
 /* Uma linha NDJSON por chamada; '\n' vira '\r\n' (o driver direto nao passa
  * pela conversao do VFS). */
-void bridge_write_line(const std::string &line)
-{
+void bridge_write_line(const std::string &line) {
     if (s_frame_mutex == nullptr) {
         return;
     }
@@ -1485,8 +1505,7 @@ void bridge_write_line(const std::string &line)
     xSemaphoreGive(s_frame_mutex);
 }
 
-int locked_log_writer(const char *format, va_list args)
-{
+int locked_log_writer(const char *format, va_list args) {
     char buf[512];
     const int n = std::vsnprintf(buf, sizeof(buf), format, args);
     if (n <= 0) {
@@ -1498,8 +1517,7 @@ int locked_log_writer(const char *format, va_list args)
 }
 
 /* ---- helpers de resultado ---- */
-dispatch_result ok_result(const request &req, std::string result_json)
-{
+dispatch_result ok_result(const request &req, std::string result_json) {
     response r;
     r.rid = req.rid;
     r.ok = true;
@@ -1513,8 +1531,7 @@ dispatch_result ok_result(const request &req, std::string result_json)
     return d;
 }
 
-dispatch_result err_result(const request &req, dispatch_error err, const std::string &detail)
-{
+dispatch_result err_result(const request &req, dispatch_error err, const std::string &detail) {
     dispatch_result d;
     d.ok = false;
     d.envelope_json = build_error_envelope(req.rid, err, detail);
@@ -1534,19 +1551,70 @@ constexpr unsigned k_inject_attempts = 40;
 constexpr std::uint32_t k_inject_retry_ms = 10;
 constexpr std::uint32_t k_inject_wait_ms = 2000;
 
-bool inject_confirmed(const char *text, std::size_t length, std::uint32_t special_key)
-{
-    for (unsigned attempt = 0; attempt < k_inject_attempts; ++attempt) {
-        if (cyberdeck_keyboard_submit_reporting(text, length, 0, special_key)) {
-            return cyberdeck_keyboard_wait_delivered(k_inject_wait_ms);
-        }
-        vTaskDelay(pdMS_TO_TICKS(k_inject_retry_ms));
+cyberdeck_serial_keyboard::submit_result serial_keyboard_submit(void *, const char *text, std::size_t length,
+                                                                std::uint8_t modifier, std::uint32_t special_key,
+                                                                std::uint32_t *token) {
+    /* Tipado: fenced SO para rejected_fenced; invalid/unavailable nao sao fence
+     * e o bridge os mapeia para internal. */
+    switch (cyberdeck_keyboard_submit_token_ex(text, length, modifier, special_key, token)) {
+    case 0:
+        return cyberdeck_serial_keyboard::submit_result::queued;
+    case 1:
+        return cyberdeck_serial_keyboard::submit_result::rejected_fenced;
+    case 2:
+        return cyberdeck_serial_keyboard::submit_result::rejected_invalid;
+    case 3:
+    default:
+        return cyberdeck_serial_keyboard::submit_result::unavailable;
     }
-    return false;
 }
 
-std::string truncate_left_utf8_local(const std::string &s, std::size_t limit)
-{
+cyberdeck_serial_keyboard::delivery serial_keyboard_wait(void *, std::uint32_t token, std::uint32_t timeout_ms) {
+    switch (cyberdeck_keyboard_wait_token(token, timeout_ms)) {
+    case 0:
+        return cyberdeck_serial_keyboard::delivery::delivered;
+    case 1:
+        return cyberdeck_serial_keyboard::delivery::cancelled;
+    case 2:
+        return cyberdeck_serial_keyboard::delivery::denied_fenced;
+    case 3:
+        return cyberdeck_serial_keyboard::delivery::timeout;
+    default:
+        return cyberdeck_serial_keyboard::delivery::invalid;
+    }
+}
+
+bool serial_keyboard_release(void *, std::uint32_t token) {
+    return cyberdeck_keyboard_release_token(token);
+}
+
+void serial_keyboard_delay(void *, std::uint32_t ms) {
+    vTaskDelay(pdMS_TO_TICKS(ms));
+}
+
+cyberdeck_serial_keyboard::gateway serial_keyboard_gateway() {
+    cyberdeck_serial_keyboard::gateway value{};
+    value.submit = serial_keyboard_submit;
+    value.wait = serial_keyboard_wait;
+    value.release = serial_keyboard_release;
+    value.delay = serial_keyboard_delay;
+    return value;
+}
+
+/* App-lifetime: o backlog/reaper de tokens de timeout precisa sobreviver entre
+ * chamadas.  A task serial e serializada (um request por vez), entao o estado
+ * unico e seguro. */
+cyberdeck_serial_keyboard::session &serial_keyboard_session() {
+    static cyberdeck_serial_keyboard::session instance(serial_keyboard_gateway());
+    return instance;
+}
+
+cyberdeck_serial_keyboard::status inject_special(std::uint32_t special_key) {
+    auto &flow = serial_keyboard_session();
+    return flow.press(special_key);
+}
+
+std::string truncate_left_utf8_local(const std::string &s, std::size_t limit) {
     if (s.size() <= limit) {
         return s;
     }
@@ -1558,68 +1626,53 @@ std::string truncate_left_utf8_local(const std::string &s, std::size_t limit)
     return s.substr(safe);
 }
 
-void inject_text(const char *text, std::size_t len)
-{
-    if (text == nullptr || len == 0) {
-        return;
-    }
-    (void)inject_confirmed(text, len, 0);
-    vTaskDelay(pdMS_TO_TICKS(k_inject_delay_ms));
+cyberdeck_serial_keyboard::status inject_text(const char *text, std::size_t len) {
+    if (text == nullptr || len == 0)
+        return cyberdeck_serial_keyboard::status::delivered;
+    auto &flow = serial_keyboard_session();
+    return flow.type_segments(std::string(text, len));
 }
 
-void inject_enter()
-{
-    (void)inject_confirmed(nullptr, 0, LV_KEY_ENTER);
-    vTaskDelay(pdMS_TO_TICKS(k_inject_delay_ms));
+cyberdeck_serial_keyboard::status inject_enter() {
+    return inject_special(LV_KEY_ENTER);
 }
 
-void inject_escape()
-{
-    (void)inject_confirmed(nullptr, 0, LV_KEY_ESC);
-    vTaskDelay(pdMS_TO_TICKS(k_inject_delay_ms));
+cyberdeck_serial_keyboard::status inject_escape() {
+    return inject_special(LV_KEY_ESC);
 }
 
-void inject_backspace()
-{
-    (void)inject_confirmed(nullptr, 0, LV_KEY_BACKSPACE);
-    vTaskDelay(pdMS_TO_TICKS(k_inject_delay_ms));
+cyberdeck_serial_keyboard::status inject_backspace() {
+    return inject_special(LV_KEY_BACKSPACE);
 }
 
-bool is_utf8_continuation(char c)
-{
+bool is_utf8_continuation(char c) {
     const auto u = static_cast<unsigned char>(c);
     return (u & 0xC0) == 0x80;
 }
 
-/* Envia em segmentos de no maximo 1024 bytes, sem cortar sequencia UTF-8. */
-void inject_text_segmented(const std::string &text)
-{
-    std::size_t i = 0;
-    while (i < text.size()) {
-        std::size_t n = std::min<std::size_t>(1024, text.size() - i);
-        if (i + n < text.size()) {
-            while (n > 1 && is_utf8_continuation(text[i + n])) {
-                --n;
-            }
-        }
-        inject_text(text.data() + i, n);
-        i += n;
-    }
+cyberdeck_serial_keyboard::status inject_text_segmented(const std::string &text) {
+    auto &flow = serial_keyboard_session();
+    return flow.type_segments(text);
 }
 
 /* "clear" digitado no prompt + Enter (CYBERDECK_CMD_CLEAR); prefixo de
  * backspaces limitado evita lixo residual na linha de edicao. */
-void exec_ui_clear()
-{
-    for (int i = 0; i < k_clear_backspaces; ++i) {
-        inject_backspace();
+dispatch_error exec_ui_clear() {
+    auto &flow = serial_keyboard_session();
+    switch (flow.clear_line()) {
+    case cyberdeck_serial_keyboard::status::delivered:
+        return dispatch_error::none;
+    case cyberdeck_serial_keyboard::status::fenced:
+        return dispatch_error::fenced;
+    case cyberdeck_serial_keyboard::status::timeout:
+        return dispatch_error::internal;
+    case cyberdeck_serial_keyboard::status::unavailable:
+    default:
+        return dispatch_error::internal;
     }
-    inject_text("clear", 5);
-    inject_enter();
 }
 
-void exec_ui_type(const std::string &text)
-{
+dispatch_error exec_ui_type(const std::string &text) {
     std::vector<std::string> lines;
     std::string cur;
     for (char c : text) {
@@ -1635,75 +1688,37 @@ void exec_ui_type(const std::string &text)
         lines.pop_back(); /* o \n final ja vira o Enter final */
     }
     for (std::size_t i = 0; i < lines.size(); ++i) {
-        inject_text_segmented(lines[i]);
+        const auto typed = inject_text_segmented(lines[i]);
+        if (typed != cyberdeck_serial_keyboard::status::delivered) {
+            return typed == cyberdeck_serial_keyboard::status::fenced ? dispatch_error::fenced
+                                                                      : dispatch_error::internal;
+        }
         if (i + 1 < lines.size()) {
-            inject_enter();
+            const auto enter = inject_enter();
+            if (enter != cyberdeck_serial_keyboard::status::delivered) {
+                return enter == cyberdeck_serial_keyboard::status::fenced ? dispatch_error::fenced
+                                                                          : dispatch_error::internal;
+            }
         }
     }
-    inject_enter();
+    const auto enter = inject_enter();
+    return enter == cyberdeck_serial_keyboard::status::delivered ? dispatch_error::none
+           : enter == cyberdeck_serial_keyboard::status::fenced  ? dispatch_error::fenced
+                                                                 : dispatch_error::internal;
 }
 
 /* ---- alvos de UI ---- */
-lv_obj_t *find_click_at(lv_obj_t *root, std::int32_t x, std::int32_t y)
-{
-    if (root == nullptr || lv_obj_is_hidden(root)) {
-        return nullptr;
-    }
-    const auto count = static_cast<std::int32_t>(lv_obj_get_child_count(root));
-    for (std::int32_t i = count - 1; i >= 0; --i) {
-        lv_obj_t *hit = find_click_at(lv_obj_get_child(root, i), x, y);
-        if (hit != nullptr) {
-            return hit;
-        }
-    }
-    lv_point_t pt = {x, y};
-    if (lv_obj_hit_test(root, &pt)) {
-        return root;
-    }
-    return nullptr;
-}
 
-void send_clicked_async(void *user)
-{
-    lv_obj_t *obj = static_cast<lv_obj_t *>(user);
-    if (obj == nullptr || !lv_obj_is_in_widget_tree(obj)) {
-        return;
-    }
-    lv_obj_send_event(obj, LV_EVENT_CLICKED, nullptr);
-}
+/* Gate de clique sintetico (D2): o ticket recheca o fence VALIDADE antes de
+ * qualquer uso do ponteiro; LV_EVENT_DELETE invalida o job antes do callback. */
 
-lv_obj_t *find_clickable_by_text(lv_obj_t *root, const std::string &want)
-{
-    if (root == nullptr || lv_obj_is_hidden(root)) {
-        return nullptr;
-    }
-    const auto count = static_cast<std::int32_t>(lv_obj_get_child_count(root));
-    for (std::int32_t i = count - 1; i >= 0; --i) {
-        lv_obj_t *hit = find_clickable_by_text(lv_obj_get_child(root, i), want);
-        if (hit != nullptr) {
-            return hit;
-        }
-    }
-    const char *text = nullptr;
-    if (lv_obj_check_type(root, &lv_label_class)) {
-        text = lv_label_get_text(root);
-    } else if (lv_obj_check_type(root, &lv_textarea_class)) {
-        text = lv_textarea_get_text(root);
-    }
-    if (text == nullptr || want != text) {
-        return nullptr;
-    }
-    for (lv_obj_t *obj = root; obj != nullptr; obj = lv_obj_get_parent(obj)) {
-        if (lv_obj_is_clickable(obj)) {
-            return obj;
-        }
-    }
-    return nullptr;
-}
+/* Chamado pelo lifecycle da UI (deinit/reinit) ANTES de destruir os widgets e
+ * sob a posse do LVGL/display.  So libera job cujo async foi de fato cancelado;
+ * running/INVALID (nao localizado) NAO e tocado: retencao bounded + quarentena
+ * fail-closed (um arm futuro falha) - sem esperar segurando o lock do display. */
 
 /* ---- ui.dump: arvore visivel como JSON (limitada) ---- */
-void dump_obj(lv_obj_t *obj, std::string &out, int &count, bool &truncated)
-{
+void dump_obj(lv_obj_t *obj, std::string &out, int &count, bool &truncated) {
     if (obj == nullptr || truncated) {
         return;
     }
@@ -1732,9 +1747,10 @@ void dump_obj(lv_obj_t *obj, std::string &out, int &count, bool &truncated)
     }
     lv_area_t area{};
     lv_obj_get_coords(obj, &area);
-    const std::string node_json = ui_dump::serialize_node(
-        cls, text, text_truncated, area.x1, area.y1, area.x2 - area.x1 + 1, area.y2 - area.y1 + 1);
-    if (!ui_dump::append_node(out, static_cast<std::size_t>(count), node_json, truncated)) return;
+    const std::string node_json = ui_dump::serialize_node(cls, text, text_truncated, area.x1, area.y1,
+                                                          area.x2 - area.x1 + 1, area.y2 - area.y1 + 1);
+    if (!ui_dump::append_node(out, static_cast<std::size_t>(count), node_json, truncated))
+        return;
     ++count;
     const auto child_count = static_cast<std::int32_t>(lv_obj_get_child_count(obj));
     for (std::int32_t i = 0; i < child_count; ++i) {
@@ -1752,8 +1768,8 @@ struct capture {
     int height = 0;
 };
 
-constexpr std::size_t k_snapshot_max_bytes = static_cast<std::size_t>(BSP_LCD_H_RES) * BSP_LCD_V_RES *
-                                             sizeof(std::uint16_t);
+constexpr std::size_t k_snapshot_max_bytes =
+    static_cast<std::size_t>(BSP_LCD_H_RES) * BSP_LCD_V_RES * sizeof(std::uint16_t);
 constexpr std::size_t k_snapshot_alignment_slack = 64;
 lv_draw_buf_t s_snapshot_draw_buf{};
 void *s_snapshot_storage = nullptr;
@@ -1762,21 +1778,19 @@ lv_result_t s_snapshot_result = LV_RESULT_INVALID;
 int s_snapshot_width = 0;
 int s_snapshot_height = 0;
 
-bool ensure_snapshot_storage()
-{
+bool ensure_snapshot_storage() {
     if (s_snapshot_storage == nullptr) {
-        s_snapshot_storage = heap_caps_malloc(k_snapshot_max_bytes + k_snapshot_alignment_slack,
-                                              MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        s_snapshot_storage =
+            heap_caps_malloc(k_snapshot_max_bytes + k_snapshot_alignment_slack, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     }
     return s_snapshot_storage != nullptr;
 }
 
-bool initialize_snapshot_draw_buf()
-{
-    if (s_snapshot_draw_buf_initialized) return true;
-    if (lv_draw_buf_init(&s_snapshot_draw_buf, BSP_LCD_H_RES, BSP_LCD_V_RES,
-                         LV_COLOR_FORMAT_RGB565, 0, s_snapshot_storage,
-                         k_snapshot_max_bytes + k_snapshot_alignment_slack) != LV_RESULT_OK) {
+bool initialize_snapshot_draw_buf() {
+    if (s_snapshot_draw_buf_initialized)
+        return true;
+    if (lv_draw_buf_init(&s_snapshot_draw_buf, BSP_LCD_H_RES, BSP_LCD_V_RES, LV_COLOR_FORMAT_RGB565, 0,
+                         s_snapshot_storage, k_snapshot_max_bytes + k_snapshot_alignment_slack) != LV_RESULT_OK) {
         heap_caps_free(s_snapshot_storage);
         s_snapshot_storage = nullptr;
         return false;
@@ -1785,21 +1799,20 @@ bool initialize_snapshot_draw_buf()
     return true;
 }
 
-void capture_screen_on_lvgl(void *)
-{
-    s_snapshot_result = lv_snapshot_take_to_draw_buf(lv_screen_active(), LV_COLOR_FORMAT_RGB565,
-                                                      &s_snapshot_draw_buf);
+void capture_screen_on_lvgl(void *) {
+    s_snapshot_result = lv_snapshot_take_to_draw_buf(lv_screen_active(), LV_COLOR_FORMAT_RGB565, &s_snapshot_draw_buf);
     if (s_snapshot_result == LV_RESULT_OK) {
         s_snapshot_width = s_snapshot_draw_buf.header.w;
         s_snapshot_height = s_snapshot_draw_buf.header.h;
     }
 }
 
-bool capture_screen(capture &out)
-{
-    if (!ensure_snapshot_storage()) return false;
+bool capture_screen(capture &out) {
+    if (!ensure_snapshot_storage())
+        return false;
     // Descriptor setup is serialized with LVGL mutations by the dispatcher lock.
-    if (!bsp_display_lock(pdMS_TO_TICKS(1000))) return false;
+    if (!bsp_display_lock(pdMS_TO_TICKS(1000)))
+        return false;
     if (!initialize_snapshot_draw_buf()) {
         bsp_display_unlock();
         return false;
@@ -1814,25 +1827,26 @@ bool capture_screen(capture &out)
     s_snapshot_width = 0;
     s_snapshot_height = 0;
     if (!cyberdeck_lvgl_dispatch::run(capture_screen_on_lvgl, &s_snapshot_draw_buf, 2000) ||
-        s_snapshot_result != LV_RESULT_OK) return false;
+        s_snapshot_result != LV_RESULT_OK)
+        return false;
 
     out.snap = &s_snapshot_draw_buf;
     out.width = s_snapshot_width;
     out.height = s_snapshot_height;
     if (out.snap->header.cf != LV_COLOR_FORMAT_RGB565 || out.width <= 0 || out.height <= 0 ||
-        out.snap->header.stride < static_cast<std::uint32_t>(out.width) * sizeof(std::uint16_t)) return false;
+        out.snap->header.stride < static_cast<std::uint32_t>(out.width) * sizeof(std::uint16_t))
+        return false;
     return true;
 }
 
-std::string base64_encode(const std::uint8_t *data, std::size_t len)
-{
+std::string base64_encode(const std::uint8_t *data, std::size_t len) {
     static const char tbl[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     std::string out;
     out.reserve(((len + 2) / 3) * 4);
     std::size_t i = 0;
     for (; i + 3 <= len; i += 3) {
-        const std::uint32_t v = (static_cast<std::uint32_t>(data[i]) << 16) |
-                                (static_cast<std::uint32_t>(data[i + 1]) << 8) | data[i + 2];
+        const std::uint32_t v =
+            (static_cast<std::uint32_t>(data[i]) << 16) | (static_cast<std::uint32_t>(data[i + 1]) << 8) | data[i + 2];
         out.push_back(tbl[(v >> 18) & 63]);
         out.push_back(tbl[(v >> 12) & 63]);
         out.push_back(tbl[(v >> 6) & 63]);
@@ -1844,8 +1858,8 @@ std::string base64_encode(const std::uint8_t *data, std::size_t len)
         out.push_back(tbl[(v >> 12) & 63]);
         out += "==";
     } else if (len - i == 2) {
-        const std::uint32_t v = (static_cast<std::uint32_t>(data[i]) << 16) |
-                                (static_cast<std::uint32_t>(data[i + 1]) << 8);
+        const std::uint32_t v =
+            (static_cast<std::uint32_t>(data[i]) << 16) | (static_cast<std::uint32_t>(data[i + 1]) << 8);
         out.push_back(tbl[(v >> 18) & 63]);
         out.push_back(tbl[(v >> 12) & 63]);
         out.push_back(tbl[(v >> 6) & 63]);
@@ -1854,8 +1868,7 @@ std::string base64_encode(const std::uint8_t *data, std::size_t len)
     return out;
 }
 
-std::string frame_event(const request &req, const char *event)
-{
+std::string frame_event(const request &req, const char *event) {
     std::string s;
     s.reserve(96);
     s += "{\"rid\":";
@@ -1866,15 +1879,13 @@ std::string frame_event(const request &req, const char *event)
     return s;
 }
 
-void send_frame(const std::string &json)
-{
+void send_frame(const std::string &json) {
     bridge_write_line(json + "\n");
 }
 
 /* Stream completo: start, chunks (Base64 canonico) e end pre-escritos;
  * envelope de retorno fica vazio (task nao reference de novo). */
-device_result exec_screen_dump(const request &req)
-{
+device_result exec_screen_dump(const request &req) {
     device_result d;
     d.handled = true;
 
@@ -1887,9 +1898,8 @@ device_result exec_screen_dump(const request &req)
     std::uint32_t crc = 0;
     std::uint32_t chunks = 0;
     if (!screen_dump_init_strided(req.rid.c_str(), cap.width, cap.height,
-                                  reinterpret_cast<const std::uint16_t *>(cap.snap->data),
-                                  cap.snap->header.stride, cap.snap->data_size,
-                                  &total, &crc, &chunks)) {
+                                  reinterpret_cast<const std::uint16_t *>(cap.snap->data), cap.snap->header.stride,
+                                  cap.snap->data_size, &total, &crc, &chunks)) {
         d.result = err_result(req, dispatch_error::internal, "bmp invalido");
         return d;
     }
@@ -1897,8 +1907,7 @@ device_result exec_screen_dump(const request &req)
     std::vector<std::uint8_t> first_chunk;
     std::uint32_t first_chunk_crc = 0;
     bool first_chunk_is_last = false;
-    if (chunks == 0 || !screen_dump_get_chunk(req.rid.c_str(), 0, first_chunk,
-                                               first_chunk_crc, first_chunk_is_last)) {
+    if (chunks == 0 || !screen_dump_get_chunk(req.rid.c_str(), 0, first_chunk, first_chunk_crc, first_chunk_is_last)) {
         send_frame(build_error_envelope(req.rid, dispatch_error::internal, "chunk falhou"));
         return d;
     }
@@ -1967,8 +1976,7 @@ struct scan_ctx {
 
 scan_ctx s_scan;
 
-void on_scan_done(const wifi_ap_record_t *aps, int count, void *ctx)
-{
+void on_scan_done(const wifi_ap_record_t *aps, int count, void *ctx) {
     auto *c = static_cast<scan_ctx *>(ctx);
     if (c == nullptr) {
         return;
@@ -1987,8 +1995,7 @@ void on_scan_done(const wifi_ap_record_t *aps, int count, void *ctx)
     }
 }
 
-device_result exec_wifi_scan(const request &req)
-{
+device_result exec_wifi_scan(const request &req) {
     device_result d;
     d.handled = true;
     if (s_scan.sem == nullptr) {
@@ -2036,8 +2043,7 @@ device_result exec_wifi_scan(const request &req)
     return d;
 }
 
-device_result exec_wifi_status(const request &req)
-{
+device_result exec_wifi_status(const request &req) {
     device_result d;
     d.handled = true;
     wifi_status_t st{};
@@ -2057,8 +2063,7 @@ device_result exec_wifi_status(const request &req)
     return d;
 }
 
-device_result exec_screen_shot(const request &req)
-{
+device_result exec_screen_shot(const request &req) {
     device_result d;
     d.handled = true;
     capture cap;
@@ -2081,8 +2086,7 @@ device_result exec_screen_shot(const request &req)
 constexpr std::size_t k_term_dump_max_bytes = 3000;
 constexpr std::size_t k_term_dump_envelope_limit = 3500;
 
-device_result exec_term_dump(const request &req)
-{
+device_result exec_term_dump(const request &req) {
     device_result d;
     d.handled = true;
     std::vector<char> raw(k_term_dump_max_bytes);
@@ -2115,8 +2119,7 @@ device_result exec_term_dump(const request &req)
     }
 }
 
-device_result exec_events_read(const request &req)
-{
+device_result exec_events_read(const request &req) {
     device_result d;
     d.handled = true;
     constexpr std::size_t k_chunk = 1024;
@@ -2159,7 +2162,8 @@ device_result exec_events_read(const request &req)
     char recovery_bytes[k_chunk];
     while (recovery_offset < recovery_total && !stop_requested()) {
         std::size_t count = 0;
-        if (cyberdeck_recovery::journal_read(recovery_offset, recovery_bytes, sizeof(recovery_bytes), &count) != ESP_OK ||
+        if (cyberdeck_recovery::journal_read(recovery_offset, recovery_bytes, sizeof(recovery_bytes), &count) !=
+                ESP_OK ||
             count == 0) {
             send_frame(build_error_envelope(req.rid, dispatch_error::internal, "recovery journal indisponivel"));
             break;
@@ -2182,8 +2186,7 @@ device_result exec_events_read(const request &req)
     return d;
 }
 
-device_result device_exec(const request &req, const std::vector<json_field> &fields)
-{
+device_result device_exec(const request &req, const std::vector<json_field> &fields) {
     device_result d;
     json_field f;
 
@@ -2247,13 +2250,27 @@ device_result device_exec(const request &req, const std::vector<json_field> &fie
     }
     if (req.type == "ui.clear") {
         d.handled = true;
-        exec_ui_clear();
+        const auto clear_error = exec_ui_clear();
+        if (clear_error != dispatch_error::none) {
+            d.result = err_result(req, clear_error,
+                                  clear_error == dispatch_error::fenced ? "keyboard input fenced"
+                                                                        : "keyboard delivery failed");
+            return d;
+        }
         d.result = ok_result(req, "{\"ok\":true}");
         return d;
     }
     if (req.type == "ui.escape") {
         d.handled = true;
-        inject_escape();
+        const auto escape = inject_escape();
+        if (escape != cyberdeck_serial_keyboard::status::delivered) {
+            d.result = err_result(req,
+                                  escape == cyberdeck_serial_keyboard::status::fenced ? dispatch_error::fenced
+                                                                                      : dispatch_error::internal,
+                                  escape == cyberdeck_serial_keyboard::status::fenced ? "keyboard input fenced"
+                                                                                      : "keyboard delivery failed");
+            return d;
+        }
         d.result = ok_result(req, "{\"ok\":true}");
         return d;
     }
@@ -2298,7 +2315,13 @@ device_result device_exec(const request &req, const std::vector<json_field> &fie
             d.result = err_result(req, dispatch_error::internal, "text deve ser string");
             return d;
         }
-        exec_ui_type(f.s);
+        const auto type_error = exec_ui_type(f.s);
+        if (type_error != dispatch_error::none) {
+            d.result =
+                err_result(req, type_error,
+                           type_error == dispatch_error::fenced ? "keyboard input fenced" : "keyboard delivery failed");
+            return d;
+        }
         d.result = ok_result(req, "{\"ok\":true}");
         return d;
     }
@@ -2313,26 +2336,24 @@ device_result device_exec(const request &req, const std::vector<json_field> &fie
         }
         const auto x = static_cast<std::int32_t>(std::atof(fx.raw.c_str()));
         const auto y = static_cast<std::int32_t>(std::atof(fy.raw.c_str()));
-        lv_obj_t *target = nullptr;
-        if (bsp_display_lock(pdMS_TO_TICKS(1000))) {
-            target = find_click_at(lv_layer_top(), x, y);
-            if (target == nullptr) {
-                target = find_click_at(lv_screen_active(), x, y);
-            }
-            if (target != nullptr) {
-                /* agenda com o lock ainda held: o cb roda na task do LVGL */
-                lv_async_call(send_clicked_async, target);
-            }
-            bsp_display_unlock();
-        } else {
-            d.result = err_result(req, dispatch_error::internal, "display busy");
-            return d;
-        }
-        if (target == nullptr) {
+        switch (cyberdeck_display_click::click_at(x, y)) {
+        case cyberdeck_display_click::result::scheduled:
+            d.result = ok_result(req, "{\"ok\":true}");
+            break;
+        case cyberdeck_display_click::result::fenced:
+            d.result = err_result(req, dispatch_error::fenced, "click input fenced");
+            break;
+        case cyberdeck_display_click::result::backpressure:
+            d.result = err_result(req, dispatch_error::internal, "click scheduling busy");
+            break;
+        case cyberdeck_display_click::result::not_found:
             d.result = err_result(req, dispatch_error::internal, "nenhum alvo clicavel no ponto");
-            return d;
+            break;
+        case cyberdeck_display_click::result::internal:
+        default:
+            d.result = err_result(req, dispatch_error::internal, "click scheduling failed");
+            break;
         }
-        d.result = ok_result(req, "{\"ok\":true}");
         return d;
     }
     if (req.type == "ui.tap") {
@@ -2343,25 +2364,24 @@ device_result device_exec(const request &req, const std::vector<json_field> &fie
             d.result = err_result(req, dispatch_error::internal, "ui.exige target/symbol");
             return d;
         }
-        lv_obj_t *target = nullptr;
-        if (bsp_display_lock(pdMS_TO_TICKS(1000))) {
-            target = find_clickable_by_text(lv_layer_top(), ft.s);
-            if (target == nullptr) {
-                target = find_clickable_by_text(lv_screen_active(), ft.s);
-            }
-            if (target != nullptr) {
-                lv_async_call(send_clicked_async, target);
-            }
-            bsp_display_unlock();
-        } else {
-            d.result = err_result(req, dispatch_error::internal, "display busy");
-            return d;
-        }
-        if (target == nullptr) {
+        switch (cyberdeck_display_click::tap_target(ft.s.c_str())) {
+        case cyberdeck_display_click::result::scheduled:
+            d.result = ok_result(req, "{\"ok\":true}");
+            break;
+        case cyberdeck_display_click::result::fenced:
+            d.result = err_result(req, dispatch_error::fenced, "click input fenced");
+            break;
+        case cyberdeck_display_click::result::backpressure:
+            d.result = err_result(req, dispatch_error::internal, "click scheduling busy");
+            break;
+        case cyberdeck_display_click::result::not_found:
             d.result = err_result(req, dispatch_error::internal, "nenhum alvo visivel com o texto");
-            return d;
+            break;
+        case cyberdeck_display_click::result::internal:
+        default:
+            d.result = err_result(req, dispatch_error::internal, "click scheduling failed");
+            break;
         }
-        d.result = ok_result(req, "{\"ok\":true}");
         return d;
     }
     if (req.type == "ui.dump") {
@@ -2390,8 +2410,7 @@ device_result device_exec(const request &req, const std::vector<json_field> &fie
 
 /* Task da ponte: monta linhas, despacha e reference o envelope (logs do
  * console chegam intercalados e sao filtrados). */
-void bridge_task_entry(void *)
-{
+void bridge_task_entry(void *) {
     /* O criador publica o handle real antes de liberar esta barreira. */
     (void)xSemaphoreTake(s_start_gate, portMAX_DELAY);
     if (!usb_serial_jtag_is_driver_installed()) {
@@ -2417,7 +2436,8 @@ void bridge_task_entry(void *)
     LineAssembler assembler;
     std::uint8_t buf[512];
     for (;;) {
-        if (stop_requested()) break;
+        if (stop_requested())
+            break;
         const int n = usb_serial_jtag_read_bytes(buf, sizeof(buf), pdMS_TO_TICKS(100));
         if (n <= 0) {
             continue;
@@ -2425,7 +2445,8 @@ void bridge_task_entry(void *)
         assembler.feed(reinterpret_cast<const char *>(buf), static_cast<std::size_t>(n));
         std::string line;
         while (assembler.next_line(line)) {
-            if (stop_requested()) break;
+            if (stop_requested())
+                break;
             const std::size_t b = line.find_first_not_of(" \t\r");
             if (b == std::string::npos || line[b] != '{') {
                 continue; /* log/console: nao e uma requisicao */
@@ -2467,8 +2488,7 @@ constexpr char k_fs_write_temp_suffix[] = ".tmp";
  * impede que uma lista de candidatos seja gerada sem fim. */
 std::atomic<std::uint32_t> s_fs_write_temp_sequence{0};
 
-std::string fs_write_make_temp_name(const std::string &base, std::uint32_t sequence)
-{
+std::string fs_write_make_temp_name(const std::string &base, std::uint32_t sequence) {
     char digits[10] = {};
     std::size_t digit_count = 0;
     std::uint32_t value = sequence;
@@ -2483,8 +2503,7 @@ std::string fs_write_make_temp_name(const std::string &base, std::uint32_t seque
     constexpr std::size_t prefix_len = sizeof(k_fs_write_temp_prefix) - 1;
     constexpr std::size_t suffix_len = sizeof(k_fs_write_temp_suffix) - 1;
     constexpr std::size_t fixed_len = prefix_len + suffix_len;
-    if (base.size() > k_fs_write_max_component ||
-        fixed_len + digit_count > k_fs_write_max_component ||
+    if (base.size() > k_fs_write_max_component || fixed_len + digit_count > k_fs_write_max_component ||
         base.size() > k_fs_write_max_component - fixed_len - digit_count) {
         return {};
     }
@@ -2500,14 +2519,11 @@ std::string fs_write_make_temp_name(const std::string &base, std::uint32_t seque
     return out;
 }
 
-std::string fs_write_next_temp_name(const std::string &base)
-{
-    return fs_write_make_temp_name(
-        base, s_fs_write_temp_sequence.fetch_add(1u, std::memory_order_relaxed));
+std::string fs_write_next_temp_name(const std::string &base) {
+    return fs_write_make_temp_name(base, s_fs_write_temp_sequence.fetch_add(1u, std::memory_order_relaxed));
 }
 
-dispatch_result fs_write_error(const request &req, dispatch_error err, const std::string &detail)
-{
+dispatch_result fs_write_error(const request &req, dispatch_error err, const std::string &detail) {
     dispatch_result d;
     d.ok = false;
     d.err = err;
@@ -2518,8 +2534,7 @@ dispatch_result fs_write_error(const request &req, dispatch_error err, const std
     return d;
 }
 
-dispatch_result fs_write_success(const request &req, const std::vector<std::uint8_t> &bytes)
-{
+dispatch_result fs_write_success(const request &req, const std::vector<std::uint8_t> &bytes) {
     std::string result = "{\"size\":";
     result += std::to_string(bytes.size());
     result += ",\"crc32\":";
@@ -2542,8 +2557,7 @@ dispatch_result fs_write_success(const request &req, const std::vector<std::uint
  * sem componente vazio, sem barra final (alvo nao pode ser diretorio),
  * sem caracteres de controle/NUL e tamanho limitado. Nenhum toque em disco
  * acontece antes desta aprovacao. */
-bool fs_write_validate_path(const std::string &path, std::string &detail)
-{
+bool fs_write_validate_path(const std::string &path, std::string &detail) {
     if (path.empty()) {
         detail = "path vazio";
         return false;
@@ -2564,8 +2578,7 @@ bool fs_write_validate_path(const std::string &path, std::string &detail)
             return false;
         }
     }
-    if (path.size() <= k_fs_write_root_len ||
-        path.compare(0, k_fs_write_root_len, k_fs_write_root) != 0) {
+    if (path.size() <= k_fs_write_root_len || path.compare(0, k_fs_write_root_len, k_fs_write_root) != 0) {
         detail = "path fora da raiz confinada /sdcard";
         return false;
     }
@@ -2602,8 +2615,7 @@ bool fs_write_validate_path(const std::string &path, std::string &detail)
 
 /* size e lido somente como inteiro decimal sem sinal e ja limitado ao
  * teto por digito (sem overflow, inclusive em size_t de 32 bits). */
-bool fs_write_parse_size(const json_field &field, std::size_t &out)
-{
+bool fs_write_parse_size(const json_field &field, std::size_t &out) {
     if (field.k != json_field::kind::number || field.raw.empty()) {
         return false;
     }
@@ -2627,8 +2639,7 @@ bool fs_write_parse_size(const json_field &field, std::size_t &out)
     return true;
 }
 
-bool b64_value(char c, std::uint32_t &out)
-{
+bool b64_value(char c, std::uint32_t &out) {
     if (c >= 'A' && c <= 'Z') {
         out = static_cast<std::uint32_t>(c - 'A');
         return true;
@@ -2652,15 +2663,14 @@ bool b64_value(char c, std::uint32_t &out)
     return false;
 }
 
-std::string b64_encode_canonical(const std::uint8_t *data, std::size_t len)
-{
+std::string b64_encode_canonical(const std::uint8_t *data, std::size_t len) {
     static const char tbl[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     std::string out;
     out.reserve(((len + 2) / 3) * 4);
     std::size_t i = 0;
     for (; i + 3 <= len; i += 3) {
-        const std::uint32_t v = (static_cast<std::uint32_t>(data[i]) << 16) |
-                                (static_cast<std::uint32_t>(data[i + 1]) << 8) | data[i + 2];
+        const std::uint32_t v =
+            (static_cast<std::uint32_t>(data[i]) << 16) | (static_cast<std::uint32_t>(data[i + 1]) << 8) | data[i + 2];
         out.push_back(tbl[(v >> 18) & 63]);
         out.push_back(tbl[(v >> 12) & 63]);
         out.push_back(tbl[(v >> 6) & 63]);
@@ -2672,8 +2682,8 @@ std::string b64_encode_canonical(const std::uint8_t *data, std::size_t len)
         out.push_back(tbl[(v >> 12) & 63]);
         out += "==";
     } else if (len - i == 2) {
-        const std::uint32_t v = (static_cast<std::uint32_t>(data[i]) << 16) |
-                                (static_cast<std::uint32_t>(data[i + 1]) << 8);
+        const std::uint32_t v =
+            (static_cast<std::uint32_t>(data[i]) << 16) | (static_cast<std::uint32_t>(data[i + 1]) << 8);
         out.push_back(tbl[(v >> 18) & 63]);
         out.push_back(tbl[(v >> 12) & 63]);
         out.push_back(tbl[(v >> 6) & 63]);
@@ -2686,8 +2696,7 @@ std::string b64_encode_canonical(const std::uint8_t *data, std::size_t len)
  * '=' apenas no fim (no maximo 2, alinhado ao ultimo quarteto) e
  * re-encode bit-identico a entrada (descarta bits residuais/padding extra).
  * A saida e NUL-safe (bytes arbitrarios em vector, nunca C-string). */
-bool b64_decode_canonical(const std::string &in, std::vector<std::uint8_t> &out)
-{
+bool b64_decode_canonical(const std::string &in, std::vector<std::uint8_t> &out) {
     out.clear();
     if (in.size() % 4 != 0) {
         return false;
@@ -2751,8 +2760,7 @@ bool b64_decode_canonical(const std::string &in, std::vector<std::uint8_t> &out)
 /* Raiz fisica do alvo. Device: /sdcard (ponto de montagem do SD). Host: o
  * teste nao tem /sdcard entao o sufixo logico e reancorado em um sandbox
  * gravavel (CYBERDECK_SD_ROOT, default /tmp/cyberdeck5_sd). */
-std::string fs_write_physical_root()
-{
+std::string fs_write_physical_root() {
 #ifdef ESP_PLATFORM
     return "/sdcard";
 #else
@@ -2769,13 +2777,12 @@ std::string fs_write_physical_root()
 #endif
 }
 
-void fs_write_ensure_physical_root(const std::string &root)
-{
+void fs_write_ensure_physical_root(const std::string &root) {
 #if !defined(ESP_PLATFORM)
     /* No host cria a raiz do sandbox (um nivel) para que o pai direto do
      * alvo exista; no device /sdcard e montado no boot e NUNCA e criado
      * aqui (falha de montagem vira erro tipado no passo de parent). */
-    struct stat info {};
+    struct stat info{};
     if (::stat(root.c_str(), &info) == 0) {
         return;
     }
@@ -2792,8 +2799,7 @@ enum class fs_lookup { missing, found, not_directory, failed };
  * e segura somente porque o prefixo fisico /sdcard do firmware e montado pelo
  * BSP como FATFS: FATFS nao possui entradas symlink, portanto nenhum
  * componente validado pode redirigir a escrita para fora da raiz. */
-fs_lookup fs_lookup_path(const std::string &path, struct stat &info)
-{
+fs_lookup fs_lookup_path(const std::string &path, struct stat &info) {
 #ifdef ESP_PLATFORM
     if (::stat(path.c_str(), &info) == 0) {
         return fs_lookup::found;
@@ -2818,9 +2824,8 @@ fs_lookup fs_lookup_path(const std::string &path, struct stat &info)
  * diretorio). Falha de consulta vira io_error; o resto, invalid_path.
  * `target_exists` permite ao commit ESP aplicar no-clobber sem fazer uma
  * segunda consulta por path. */
-bool fs_write_validate_disk(const std::string &physical, bool &target_exists,
-                            dispatch_error &err, std::string &detail)
-{
+bool fs_write_validate_disk(const std::string &physical, bool &target_exists, dispatch_error &err,
+                            std::string &detail) {
     target_exists = false;
     std::vector<std::string> prefixes;
     {
@@ -2841,7 +2846,7 @@ bool fs_write_validate_disk(const std::string &physical, bool &target_exists,
         return false;
     }
     for (std::size_t i = 0; i + 1 < prefixes.size(); ++i) {
-        struct stat info {};
+        struct stat info{};
         const fs_lookup state = fs_lookup_path(prefixes[i], info);
         if (state == fs_lookup::missing) {
             err = dispatch_error::invalid_path;
@@ -2869,7 +2874,7 @@ bool fs_write_validate_disk(const std::string &physical, bool &target_exists,
             return false;
         }
     }
-    struct stat target {};
+    struct stat target{};
     const fs_lookup state = fs_lookup_path(physical, target);
     if (state == fs_lookup::found) {
         target_exists = true;
@@ -2900,8 +2905,7 @@ bool fs_write_validate_disk(const std::string &physical, bool &target_exists,
     return true;
 }
 
-bool fs_write_write_bytes(int fd, const std::vector<std::uint8_t> &bytes)
-{
+bool fs_write_write_bytes(int fd, const std::vector<std::uint8_t> &bytes) {
     std::size_t written = 0;
     while (written < bytes.size()) {
         const ssize_t n = ::write(fd, bytes.data() + written, bytes.size() - written);
@@ -2916,13 +2920,12 @@ bool fs_write_write_bytes(int fd, const std::vector<std::uint8_t> &bytes)
     return true;
 }
 
-#if !defined(ESP_PLATFORM) && defined(O_DIRECTORY) && defined(O_NOFOLLOW) && defined(AT_FDCWD) && \
+#if !defined(ESP_PLATFORM) && defined(O_DIRECTORY) && defined(O_NOFOLLOW) && defined(AT_FDCWD) &&                      \
     defined(AT_SYMLINK_NOFOLLOW)
 /* No host, percorre e abre cada parent por descriptor.  Assim uma troca de
  * um componente por symlink entre lstat e open nao redireciona a escrita. */
-bool fs_write_open_parent(const std::string &root, const std::string &relative, int &out_dir,
-                          std::string &out_name, dispatch_error &err, std::string &detail)
-{
+bool fs_write_open_parent(const std::string &root, const std::string &relative, int &out_dir, std::string &out_name,
+                          dispatch_error &err, std::string &detail) {
     out_dir = -1;
     out_name.clear();
     int dir = ::open(root.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
@@ -2931,7 +2934,7 @@ bool fs_write_open_parent(const std::string &root, const std::string &relative, 
         detail = "falha ao abrir a raiz confinada";
         return false;
     }
-    struct stat root_info {};
+    struct stat root_info{};
     if (::fstat(dir, &root_info) != 0 || !S_ISDIR(root_info.st_mode) || S_ISLNK(root_info.st_mode)) {
         (void)::close(dir);
         err = dispatch_error::invalid_path;
@@ -2967,13 +2970,11 @@ bool fs_write_open_parent(const std::string &root, const std::string &relative, 
         if (next < 0) {
             const int saved = errno;
             (void)::close(dir);
-            err = (saved == ENOENT || saved == ENOTDIR) ? dispatch_error::invalid_path
-                                                       : dispatch_error::io_error;
-            detail = (err == dispatch_error::invalid_path) ? "parent ausente no path"
-                                                          : "falha ao abrir o parent";
+            err = (saved == ENOENT || saved == ENOTDIR) ? dispatch_error::invalid_path : dispatch_error::io_error;
+            detail = (err == dispatch_error::invalid_path) ? "parent ausente no path" : "falha ao abrir o parent";
             return false;
         }
-        struct stat info {};
+        struct stat info{};
         if (::fstat(next, &info) != 0 || !S_ISDIR(info.st_mode) || S_ISLNK(info.st_mode)) {
             (void)::close(next);
             (void)::close(dir);
@@ -2997,11 +2998,10 @@ bool fs_write_open_parent(const std::string &root, const std::string &relative, 
  * caminho ESP nao oferece openat/renameat: como o VFS FATFS nao documenta
  * replace atomico, rejeita um destino ja observado e nunca remove o destino
  * para tentar o rename novamente. Assim, uma falha preserva qualquer destino. */
-dispatch_result fs_write_commit(const request &req, const std::string &physical,
-                                const std::string &root, const std::string &relative,
-                                const std::vector<std::uint8_t> &bytes, bool target_exists)
-{
-#if !defined(ESP_PLATFORM) && defined(O_DIRECTORY) && defined(O_NOFOLLOW) && defined(AT_FDCWD) && \
+dispatch_result fs_write_commit(const request &req, const std::string &physical, const std::string &root,
+                                const std::string &relative, const std::vector<std::uint8_t> &bytes,
+                                bool target_exists) {
+#if !defined(ESP_PLATFORM) && defined(O_DIRECTORY) && defined(O_NOFOLLOW) && defined(AT_FDCWD) &&                      \
     defined(AT_SYMLINK_NOFOLLOW)
     (void)physical;
     (void)target_exists;
@@ -3013,7 +3013,7 @@ dispatch_result fs_write_commit(const request &req, const std::string &physical,
         return fs_write_error(req, open_err, open_detail);
     }
 
-    struct stat existing {};
+    struct stat existing{};
     if (::fstatat(dir, name.c_str(), &existing, AT_SYMLINK_NOFOLLOW) == 0) {
         if (S_ISLNK(existing.st_mode) || !S_ISREG(existing.st_mode)) {
             (void)::close(dir);
@@ -3024,8 +3024,7 @@ dispatch_result fs_write_commit(const request &req, const std::string &physical,
         (void)::close(dir);
         char detail[96];
         std::snprintf(detail, sizeof(detail), "falha ao consultar o alvo (errno=%d)", saved);
-        return fs_write_error(req,
-                              (saved == ENOTDIR) ? dispatch_error::invalid_path : dispatch_error::io_error,
+        return fs_write_error(req, (saved == ENOTDIR) ? dispatch_error::invalid_path : dispatch_error::io_error,
                               detail);
     }
 
@@ -3036,8 +3035,7 @@ dispatch_result fs_write_commit(const request &req, const std::string &physical,
         temporary_name = fs_write_next_temp_name(name);
         if (temporary_name.empty()) {
             (void)::close(dir);
-            return fs_write_error(req, dispatch_error::io_error,
-                                  "nome do temporario excede o limite");
+            return fs_write_error(req, dispatch_error::io_error, "nome do temporario excede o limite");
         }
         fd = ::openat(dir, temporary_name.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
         if (fd >= 0) {
@@ -3046,14 +3044,12 @@ dispatch_result fs_write_commit(const request &req, const std::string &physical,
         }
         if (errno != EEXIST) {
             (void)::close(dir);
-            return fs_write_error(req, dispatch_error::io_error,
-                                  "falha ao abrir o arquivo temporario");
+            return fs_write_error(req, dispatch_error::io_error, "falha ao abrir o arquivo temporario");
         }
     }
     if (fd < 0) {
         (void)::close(dir);
-        return fs_write_error(req, dispatch_error::io_error,
-                              "sem nome temporario unico disponivel");
+        return fs_write_error(req, dispatch_error::io_error, "sem nome temporario unico disponivel");
     }
     bool ok = fs_write_write_bytes(fd, bytes);
     if (ok && ::fsync(fd) != 0) {
@@ -3111,8 +3107,7 @@ dispatch_result fs_write_commit(const request &req, const std::string &physical,
     for (std::size_t attempt = 0; attempt < k_fs_write_temp_attempts; ++attempt) {
         const std::string temporary_name = fs_write_next_temp_name(base_name);
         if (temporary_name.empty()) {
-            return fs_write_error(req, dispatch_error::io_error,
-                                  "nome do temporario excede o limite");
+            return fs_write_error(req, dispatch_error::io_error, "nome do temporario excede o limite");
         }
         temporary = directory + temporary_name;
         fd = ::open(temporary.c_str(), open_flags, 0600);
@@ -3121,15 +3116,13 @@ dispatch_result fs_write_commit(const request &req, const std::string &physical,
             break;
         }
         if (errno != EEXIST) {
-            return fs_write_error(req, dispatch_error::io_error,
-                                  "falha ao abrir o arquivo temporario");
+            return fs_write_error(req, dispatch_error::io_error, "falha ao abrir o arquivo temporario");
         }
     }
     if (fd < 0) {
-        return fs_write_error(req, dispatch_error::io_error,
-                              "sem nome temporario unico disponivel");
+        return fs_write_error(req, dispatch_error::io_error, "sem nome temporario unico disponivel");
     }
-    struct stat opened {};
+    struct stat opened{};
     if (::fstat(fd, &opened) != 0 || S_ISLNK(opened.st_mode) || !S_ISREG(opened.st_mode)) {
         (void)::close(fd);
         if (temporary_created) {
@@ -3168,8 +3161,7 @@ dispatch_result fs_write_commit(const request &req, const std::string &physical,
  * decodificado <= 2048 e entao faz commit seguro por temp unico + rename.
  * Aloca no maximo o payload decodificado (<= 2048) + path (<= 240) + nome
  * temporario (<= 255). */
-dispatch_result exec_fs_write(const request &req, const std::vector<json_field> &fields)
-{
+dispatch_result exec_fs_write(const request &req, const std::vector<json_field> &fields) {
     json_field path_field;
     json_field data_field;
     json_field size_field;
@@ -3203,7 +3195,8 @@ dispatch_result exec_fs_write(const request &req, const std::vector<json_field> 
     }
 #ifdef ESP_PLATFORM
     auto io_lease = cyberdeck_sd_io::acquire_global(cyberdeck_sd_io::access::write);
-    if (!io_lease) return fs_write_error(req, dispatch_error::io_error, "SD storage is closing");
+    if (!io_lease)
+        return fs_write_error(req, dispatch_error::io_error, "SD storage is closing");
 #endif
     const std::string root = fs_write_physical_root();
     fs_write_ensure_physical_root(root);
@@ -3217,7 +3210,8 @@ dispatch_result exec_fs_write(const request &req, const std::vector<json_field> 
     }
     auto result = fs_write_commit(req, physical, root, relative, bytes, target_exists);
 #ifdef ESP_PLATFORM
-    if (!result.ok) cyberdeck_sd_io::record_global_persistence_failure();
+    if (!result.ok)
+        cyberdeck_sd_io::record_global_persistence_failure();
 #endif
     return result;
 }
@@ -3228,8 +3222,7 @@ dispatch_result exec_fs_write(const request &req, const std::vector<json_field> 
 /* dispatch_one                                                        */
 /* ================================================================== */
 
-dispatch_result dispatch_one(const char *line, std::size_t len)
-{
+dispatch_result dispatch_one(const char *line, std::size_t len) {
     dispatch_result res;
     request req;
     dispatch_error err = dispatch_error::none;
@@ -3257,8 +3250,8 @@ dispatch_result dispatch_one(const char *line, std::size_t len)
 #ifdef ESP_PLATFORM
         const bool available = cyberdeck_music::global_player().diagnostics_snapshot(stats);
 #else
-        const bool available = s_music_diagnostics_provider != nullptr &&
-                               s_music_diagnostics_provider(s_music_diagnostics_context, stats);
+        const bool available =
+            s_music_diagnostics_provider != nullptr && s_music_diagnostics_provider(s_music_diagnostics_context, stats);
 #endif
         if (!available) {
             res.ok = false;
@@ -3279,8 +3272,8 @@ dispatch_result dispatch_one(const char *line, std::size_t len)
         cyberdeck_music::snapshot status{};
         bool queue_scanning = false;
 #ifdef ESP_PLATFORM
-        const bool available = cyberdeck_music::global_player().running() &&
-                               cyberdeck_music::global_application().player_snapshot(status);
+        const bool available =
+            cyberdeck_music::global_player().running() && cyberdeck_music::global_application().player_snapshot(status);
         if (available)
             queue_scanning = cyberdeck_music::global_application().queue_scan_active();
 #else
@@ -3308,8 +3301,7 @@ dispatch_result dispatch_one(const char *line, std::size_t len)
         if (available)
             metrics = cyberdeck_music::global_application().scan_metrics();
 #else
-        const bool available = s_music_scan_provider != nullptr &&
-                               s_music_scan_provider(s_music_scan_context, metrics);
+        const bool available = s_music_scan_provider != nullptr && s_music_scan_provider(s_music_scan_context, metrics);
 #endif
         if (!available) {
             res.ok = false;
@@ -3446,13 +3438,26 @@ dispatch_result dispatch_one(const char *line, std::size_t len)
 
 #ifdef ESP_PLATFORM
 
-bool bridge_start(void)
-{
-    if (!ensure_lifecycle_sync()) return false;
+bool bridge_start(void) {
+    if (!ensure_lifecycle_sync())
+        return false;
+    /* Risco (b): stop falho deixa a admissao de clique PAUSADA e sem proof.
+     * Rejeita ja no primeiro start, antes de criar worker (nada a desfazer). */
+    if (cyberdeck_display_click::admission_paused() && !cyberdeck_display_click::normal_stop_pending())
+        return false;
     xSemaphoreTake(s_lifecycle_mutex, portMAX_DELAY);
     const lifecycle_state state = s_lifecycle.load(std::memory_order_acquire);
     if (state == lifecycle_state::running) {
         xSemaphoreGive(s_lifecycle_mutex);
+        /* Pausa normal pendente: tenta retomar protegido; se o proof/drain nao
+         * existir e a admissao continuar pausada, falha fechado (nunca true com
+         * admissao pausada). */
+        if (cyberdeck_display_click::normal_stop_pending()) {
+            if (!cyberdeck_display_click::resume_after_serial_start(cyberdeck_display_click::pending_generation()))
+                return false;
+        } else if (cyberdeck_display_click::admission_paused()) {
+            return false;
+        }
         return true;
     }
     if (state == lifecycle_state::starting || state == lifecycle_state::stopping ||
@@ -3460,6 +3465,8 @@ bool bridge_start(void)
         xSemaphoreGive(s_lifecycle_mutex);
         return false;
     }
+    const std::uint64_t generation = ++s_lifecycle_generation;
+    s_task_generation = generation;
     s_lifecycle.store(lifecycle_state::starting, std::memory_order_release);
     if (s_frame_mutex == nullptr) {
         s_frame_mutex = xSemaphoreCreateMutex();
@@ -3478,8 +3485,10 @@ bool bridge_start(void)
             return false;
         }
     }
-    while (xSemaphoreTake(s_start_gate, 0) == pdTRUE) {}
-    while (xSemaphoreTake(s_ready, 0) == pdTRUE) {}
+    while (xSemaphoreTake(s_start_gate, 0) == pdTRUE) {
+    }
+    while (xSemaphoreTake(s_ready, 0) == pdTRUE) {
+    }
     s_stop_requested.store(false, std::memory_order_release);
     s_ready_ok.store(false, std::memory_order_release);
     TaskHandle_t task = nullptr;
@@ -3489,52 +3498,133 @@ bool bridge_start(void)
     // an 8 KB stack (stack protection fault in "serial_brg"). The defensive
     // margin stays even after removing the duplicated state copy in
     // cyberdeck_recovery::save_after_transition.
-    const BaseType_t created =
-        xTaskCreate(bridge_task_entry, "serial_brg", 16384, nullptr, 3, &task);
+    const BaseType_t created = xTaskCreate(bridge_task_entry, "serial_brg", 16384, nullptr, 3, &task);
     if (created != pdPASS) {
         s_lifecycle.store(lifecycle_state::failed, std::memory_order_release);
         xSemaphoreGive(s_lifecycle_mutex);
+        cyberdeck_display_click::discard_resume_proof();
         return false;
     }
     s_task_handle.store(task, std::memory_order_release);
     xSemaphoreGive(s_start_gate);
     xSemaphoreGive(s_lifecycle_mutex);
 
-    const bool ready = xSemaphoreTake(s_ready, pdMS_TO_TICKS(2000)) == pdTRUE &&
-                       s_ready_ok.load(std::memory_order_acquire);
+    const bool ready =
+        xSemaphoreTake(s_ready, pdMS_TO_TICKS(2000)) == pdTRUE && s_ready_ok.load(std::memory_order_acquire);
     xSemaphoreTake(s_lifecycle_mutex, portMAX_DELAY);
     if (ready && !s_stop_requested.load(std::memory_order_acquire) &&
         s_lifecycle.load(std::memory_order_acquire) == lifecycle_state::starting) {
+        if (s_lifecycle_generation != generation) {
+            xSemaphoreGive(s_lifecycle_mutex);
+            return false; /* stop concorrente venceu: nao declara running */
+        }
         s_lifecycle.store(lifecycle_state::running, std::memory_order_release);
         xSemaphoreGive(s_lifecycle_mutex);
+        /* Reabre a pausa normal SOMENTE depois do start bem-sucedido.  Se a
+         * admissao continua pausada e o resume nao for provado, NAO deixa o
+         * worker recem-criado solto nem declara o servico restaurado: pede
+         * stop, espera bounded e falha fechado. */
+        const bool pending = cyberdeck_display_click::normal_stop_pending();
+        const bool paused_after = cyberdeck_display_click::admission_paused();
+        if (pending || paused_after) {
+            /* O proof pertence a geracao do STOP; o still_current abaixo
+             * continua checando a geracao do START. */
+            using cyberdeck_display_click::pending_generation;
+            using cyberdeck_display_click::resume_after_serial_start;
+            const bool resumed = pending && resume_after_serial_start(pending_generation());
+            if (!resumed) {
+                xSemaphoreTake(s_lifecycle_mutex, portMAX_DELAY);
+                s_stop_requested.store(true, std::memory_order_release);
+                s_lifecycle.store(lifecycle_state::stopping, std::memory_order_release);
+                xSemaphoreGive(s_lifecycle_mutex);
+                constexpr TickType_t k_rollback_budget_ms = 1000;
+                const TickType_t deadline = xTaskGetTickCount() + pdMS_TO_TICKS(k_rollback_budget_ms);
+                while (s_task_handle.load(std::memory_order_acquire) != nullptr && xTaskGetTickCount() < deadline)
+                    vTaskDelay(1);
+                /* Worker ainda vivo: reafirma `stopping` + retem o handle SOB o
+                 * lock de lifecycle (task_finished publica o terminal na mesma
+                 * geracao).  NUNCA marca failed nem solta a task. */
+                xSemaphoreTake(s_lifecycle_mutex, portMAX_DELAY);
+                if (s_task_handle.load(std::memory_order_acquire) != nullptr && s_lifecycle_generation == generation) {
+                    s_lifecycle.store(lifecycle_state::stopping, std::memory_order_release);
+                }
+                xSemaphoreGive(s_lifecycle_mutex);
+                cyberdeck_display_click::discard_resume_proof();
+                return false;
+            }
+            xSemaphoreTake(s_lifecycle_mutex, portMAX_DELAY);
+            const bool still_current = s_lifecycle_generation == generation &&
+                                       s_lifecycle.load(std::memory_order_acquire) == lifecycle_state::running;
+            xSemaphoreGive(s_lifecycle_mutex);
+            if (!still_current)
+                return false; /* stop concorrente: nao true */
+        }
         return true;
     }
     s_stop_requested.store(true, std::memory_order_release);
     s_lifecycle.store(lifecycle_state::stopping, std::memory_order_release);
     xSemaphoreGive(s_lifecycle_mutex);
+    /* Start falho nao deixa proof reutilizavel: o proximo start exige novo
+     * stop/drain que o reemita. */
+    cyberdeck_display_click::discard_resume_proof();
     return false;
 }
 
-bool bridge_stop(std::uint32_t timeout_ms)
-{
-    if (!ensure_lifecycle_sync()) return false;
+bool bridge_stop(std::uint32_t timeout_ms) {
+    if (!ensure_lifecycle_sync())
+        return false;
     xSemaphoreTake(s_lifecycle_mutex, portMAX_DELAY);
     const lifecycle_state state = s_lifecycle.load(std::memory_order_acquire);
-    if (state == lifecycle_state::stopped || state == lifecycle_state::failed) {
-        xSemaphoreGive(s_lifecycle_mutex);
-        return true;
+    const std::uint64_t generation = ++s_lifecycle_generation;
+    if (state != lifecycle_state::stopped && state != lifecycle_state::failed) {
+        s_stop_requested.store(true, std::memory_order_release);
+        s_lifecycle.store(lifecycle_state::stopping, std::memory_order_release);
     }
-    s_stop_requested.store(true, std::memory_order_release);
-    s_lifecycle.store(lifecycle_state::stopping, std::memory_order_release);
     xSemaphoreGive(s_lifecycle_mutex);
+
+    /* STOP NORMAL (restart): pausa reversivel fora do lock de lifecycle. */
+    cyberdeck_display_click::set_lifecycle_generation(generation);
+    cyberdeck_display_click::pause_admission();
 
     const TickType_t start = xTaskGetTickCount();
     const TickType_t limit = pdMS_TO_TICKS(timeout_ms);
     while (s_task_handle.load(std::memory_order_acquire) != nullptr) {
-        if (limit == 0 || (xTaskGetTickCount() - start) >= limit) return false;
+        if (limit == 0 || (xTaskGetTickCount() - start) >= limit)
+            return false;
         vTaskDelay(1);
     }
-    return true;
+    const TickType_t elapsed = xTaskGetTickCount() - start;
+    const std::uint32_t remaining_ms =
+        limit == 0 || elapsed >= limit ? 0 : static_cast<std::uint32_t>(pdTICKS_TO_MS(limit - elapsed));
+    return cyberdeck_display_click::pause_for_serial_stop(remaining_ms, generation);
+}
+
+/* SHUTDOWN/poweroff: admissao sticky, join fora do display lock e drain
+ * provado; nunca reabre (nem em bridge_start). */
+bool bridge_quiesce_for_shutdown(std::uint32_t timeout_ms) {
+    if (!ensure_lifecycle_sync())
+        return false;
+    xSemaphoreTake(s_lifecycle_mutex, portMAX_DELAY);
+    const lifecycle_state state = s_lifecycle.load(std::memory_order_acquire);
+    ++s_lifecycle_generation;
+    if (state != lifecycle_state::stopped && state != lifecycle_state::failed) {
+        s_stop_requested.store(true, std::memory_order_release);
+        s_lifecycle.store(lifecycle_state::stopping, std::memory_order_release);
+    }
+    xSemaphoreGive(s_lifecycle_mutex);
+
+    cyberdeck_display_click::close_admission();
+    const TickType_t start = xTaskGetTickCount();
+    const TickType_t limit = pdMS_TO_TICKS(timeout_ms);
+    while (s_task_handle.load(std::memory_order_acquire) != nullptr) {
+        if (limit == 0 || (xTaskGetTickCount() - start) >= limit)
+            return false;
+        vTaskDelay(1);
+    }
+    const TickType_t elapsed = xTaskGetTickCount() - start;
+    const std::uint32_t remaining_ms =
+        limit == 0 || elapsed >= limit ? 0 : static_cast<std::uint32_t>(pdTICKS_TO_MS(limit - elapsed));
+    return cyberdeck_display_click::quiesce_for_shutdown(remaining_ms);
 }
 
 #endif // ESP_PLATFORM

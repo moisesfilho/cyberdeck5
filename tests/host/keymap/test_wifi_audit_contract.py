@@ -1578,10 +1578,21 @@ def main() -> int:
             "persistence ACK must be rendered only after draining completion")
     require("if (exported.ok)" in timer or "if (saved.ok)" in timer or "if (result.ok)" in timer,
             "the persisted ACK must remain gated by the successful result")
-    require_absent(request + timer,
-                   ("export_file(", "write_all(", "fsync(", "rename(", "open(",
+    require_absent(without_comments(request + timer),
+                   ("export_file(", "write_all(", "fsync(", "rename(",
                     "safe_export("),
                    "UI/LVGL completion paths must not perform blocking file I/O")
+    # A real VFS/POSIX open must be distinguished from the UI ingress predicate
+    # `ui_ingress_open()`: the negative lookbehind rejects an identifier
+    # character (including `_`) immediately before `open`.
+    open_call = re.compile(r"(?<![\w])open\s*\(")
+    require(open_call.search(without_comments(request + timer)) is None,
+            "UI/LVGL completion paths must not perform blocking file I/O: "
+            "found a real open( call")
+    require(open_call.search("if (!ui_ingress_open())") is None,
+            "the open( detector must not flag ui_ingress_open()")
+    require(open_call.search("::open(path, 0)") is not None,
+            "the open( detector must still flag a real ::open( call")
     require("portMAX_DELAY" not in request + timer,
             "UI/LVGL audit paths must not wait indefinitely for persistence")
     require_absent(persistence.lower(),

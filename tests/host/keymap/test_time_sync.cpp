@@ -25,13 +25,20 @@ wifi_state_cb_t cb{};
 void *cb_ctx{};
 wifi_status_t status{};
 int gets{}, sets{};
-int task_creations{}, task_deletions{}, callbacks_added{};
+std::atomic<int> task_creations{0}, task_deletions{0}, callbacks_added{0};
+std::atomic<int> add_failures_remaining{0}, remove_failures_remaining{0}, remove_calls{0};
+esp_err_t add_failure_result = ESP_ERR_NO_MEM;
+esp_err_t remove_failure_result = ESP_ERR_TIMEOUT;
+bool lazy_mutex_barrier{};
+std::atomic<int> lazy_mutex_entries{0};
+std::atomic<int> mutex_creations{0}, binary_creations{0};
 int active_requests{}, max_active_requests{}, cleanups{};
 int durable_calls{}, durable_successes{}, durable_failures{}, durable_failures_remaining{};
 esp_err_t durable_failure_result = ESP_ERR_NO_MEM;
 int primary_gets{}, fallback_gets{};
 timeval clock{};
 bool pending{}, release{}, split_body{}, stop_callback_removed{};
+bool add_block{}, add_entered{}, add_release{};
 bool pause_after_primary_failure{}, primary_failure_paused{};
 bool suppress_retries = true;
 bool route_matrix = false;
@@ -91,22 +98,50 @@ extern "C" esp_err_t event_log_write_durable(char level, const char *tag, const 
 }
 
 extern "C" esp_err_t wifi_mgr_add_state_callback(wifi_state_cb_t cb, void *ctx) {
+    {
+        std::unique_lock<std::mutex> l(fake::m);
+        if (fake::add_block) {
+            fake::add_entered = true;
+            fake::cv.notify_all();
+            fake::cv.wait(l, [] { return fake::add_release; });
+        }
+    }
+    {
+        std::lock_guard<std::mutex> l(fake::m);
+        if (fake::add_failures_remaining > 0) {
+            --fake::add_failures_remaining;
+            return fake::add_failure_result;
+        }
+    }
     fake::cb = cb;
     fake::cb_ctx = ctx;
     ++fake::callbacks_added;
     return ESP_OK;
 }
+extern "C" esp_err_t wifi_mgr_remove_state_callback_bounded(wifi_state_cb_t cb, void *ctx, uint32_t) {
+    {
+        std::lock_guard<std::mutex> l(fake::m);
+        ++fake::remove_calls;
+        if (fake::remove_failures_remaining > 0) {
+            --fake::remove_failures_remaining;
+            return fake::remove_failure_result;
+        }
+    }
+    return wifi_mgr_remove_state_callback(cb, ctx);
+}
 extern "C" esp_err_t wifi_mgr_remove_state_callback(wifi_state_cb_t cb, void *ctx) {
     {
         std::lock_guard<std::mutex> l(fake::m);
-        fake::stop_callback_removed = true;
+        if (fake::cb == cb && fake::cb_ctx == ctx) {
+            fake::cb = nullptr;
+            fake::cb_ctx = nullptr;
+            fake::stop_callback_removed = true;
+            fake::cv.notify_all();
+            return ESP_OK;
+        }
     }
-    fake::cv.notify_all();
-    if (fake::cb == cb && fake::cb_ctx == ctx) {
-        fake::cb = nullptr;
-        fake::cb_ctx = nullptr;
-    }
-    return ESP_OK;
+    /* Real manager: absent -> ESP_ERR_NOT_FOUND (remove is not a no-op). */
+    return ESP_ERR_NOT_FOUND;
 }
 extern "C" esp_err_t wifi_mgr_get_status(wifi_status_t *s) {
     *s = fake::status;
@@ -206,28 +241,68 @@ struct Sem {
     std::mutex m;
     std::condition_variable cv;
     bool value = false;
+    bool mutex = false;
+    /* Test-owned lifetime guard: production may vSemaphoreDelete after the ACK
+     * while the worker is still returning from xSemaphoreGive/notify.  Defer the
+     * fake destruction until no fake operation is in flight. */
+    std::atomic<int> users{0};
 };
+extern "C" SemaphoreHandle_t xSemaphoreCreateMutex() {
+    auto *s = new Sem;
+    s->value = true; /* FreeRTOS mutex starts available, unlike a binary semaphore */
+    s->mutex = true;
+    {
+        std::unique_lock<std::mutex> l(fake::m);
+        ++fake::mutex_creations;
+        if (fake::lazy_mutex_barrier) {
+            ++fake::lazy_mutex_entries;
+            fake::cv.notify_all();
+            /* Bounded seam: a correct CAS-once start creates ONE mutex and must
+             * not hang waiting for a second creator; the original double-create
+             * still overlaps and creates two. */
+            fake::cv.wait_for(l, std::chrono::milliseconds(100), [] { return fake::lazy_mutex_entries >= 2; });
+        }
+    }
+    return s;
+}
+extern "C" TickType_t xTaskGetTickCount() {
+    using namespace std::chrono;
+    return static_cast<TickType_t>(duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count());
+}
 extern "C" SemaphoreHandle_t xSemaphoreCreateBinary() {
+    {
+        std::lock_guard<std::mutex> l(fake::m);
+        ++fake::binary_creations;
+    }
     return new Sem;
 }
 extern "C" void vSemaphoreDelete(SemaphoreHandle_t s) {
-    delete static_cast<Sem *>(s);
+    auto *x = static_cast<Sem *>(s);
+    while (x->users.load(std::memory_order_acquire) != 0)
+        std::this_thread::yield();
+    delete x;
 }
 extern "C" BaseType_t xSemaphoreGive(SemaphoreHandle_t s) {
     auto *x = static_cast<Sem *>(s);
+    x->users.fetch_add(1, std::memory_order_acq_rel);
     {
         std::lock_guard<std::mutex> l(x->m);
         x->value = true;
     }
     x->cv.notify_one();
+    x->users.fetch_sub(1, std::memory_order_acq_rel);
     return pdTRUE;
 }
 extern "C" BaseType_t xSemaphoreTake(SemaphoreHandle_t s, TickType_t ms) {
     auto *x = static_cast<Sem *>(s);
+    x->users.fetch_add(1, std::memory_order_acq_rel);
     std::unique_lock<std::mutex> l(x->m);
-    if (!x->cv.wait_for(l, std::chrono::milliseconds(ms), [&] { return x->value; }))
+    if (!x->cv.wait_for(l, std::chrono::milliseconds(ms), [&] { return x->value; })) {
+        x->users.fetch_sub(1, std::memory_order_acq_rel);
         return pdFALSE;
+    }
     x->value = false;
+    x->users.fetch_sub(1, std::memory_order_acq_rel);
     return pdTRUE;
 }
 extern "C" BaseType_t xTaskCreateWithCaps(TaskFunction_t fn, const char *, uint32_t, void *arg, unsigned,
@@ -248,7 +323,10 @@ extern "C" void vTaskDeleteWithCaps(TaskHandle_t handle) {
 extern "C" void vTaskDelay(TickType_t) {}
 
 static void reset() {
-    fake::release = true;
+    {
+        std::lock_guard<std::mutex> l(fake::m);
+        fake::release = true;
+    }
     fake::cv.notify_all();
     std::this_thread::sleep_for(std::chrono::milliseconds(2));
     fake::gets = fake::sets = 0;
@@ -257,9 +335,20 @@ static void reset() {
     fake::durable_calls = fake::durable_successes = fake::durable_failures = 0;
     fake::durable_failures_remaining = 0;
     fake::durable_failure_result = ESP_ERR_NO_MEM;
+    fake::add_failures_remaining.store(0);
+    fake::remove_failures_remaining.store(0);
+    fake::remove_calls.store(0);
+    fake::add_failure_result = ESP_ERR_NO_MEM;
+    fake::remove_failure_result = ESP_ERR_TIMEOUT;
+    fake::lazy_mutex_barrier = false;
+    fake::lazy_mutex_entries.store(0);
+    fake::mutex_creations.store(0);
+    fake::binary_creations.store(0);
     fake::primary_gets = fake::fallback_gets = 0;
     fake::split_body = false;
     fake::stop_callback_removed = false;
+    fake::cb = nullptr;
+    fake::cb_ctx = nullptr;
     fake::pause_after_primary_failure = false;
     fake::primary_failure_paused = false;
     fake::suppress_retries = true;
@@ -289,7 +378,10 @@ static void no_ip() {
         fake::cb(&fake::status, true, fake::cb_ctx);
 }
 static void finish() {
-    fake::release = true;
+    {
+        std::lock_guard<std::mutex> l(fake::m);
+        fake::release = true;
+    }
     fake::cv.notify_all();
 }
 static void wait_pending() {
@@ -327,7 +419,143 @@ static void wait_idle() {
     }
 }
 
-int main() {
+static int failures = 0;
+static void check(bool condition, const char *message) {
+    if (!condition) {
+        std::printf("FAIL: %s\n", message);
+        ++failures;
+    }
+}
+
+static void test_remove_timeout_then_retry_ack() {
+    reset();
+    assert(cyberdeck_time_sync_start() == ESP_OK);
+    const int removes_before = fake::remove_calls;
+    fake::remove_failures_remaining = 1;
+    const esp_err_t first = cyberdeck_time_sync_stop(200);
+    check(first != ESP_OK, "first stop must fail closed on a bounded remove timeout");
+    check(fake::remove_calls == removes_before + 1, "first stop must attempt one bounded remove");
+    check(!fake::stop_callback_removed, "callback must be retained on remove timeout");
+    const esp_err_t second = cyberdeck_time_sync_stop(2000);
+    check(second == ESP_OK, "retry must ACK after the remove timeout");
+    check(fake::remove_calls == removes_before + 2, "retry must perform the second bounded remove");
+    check(fake::stop_callback_removed, "retry must remove the callback");
+    check(fake::task_deletions == 1, "retry must join/delete the worker exactly once");
+    assert(cyberdeck_time_sync_start() == ESP_OK);
+    assert(cyberdeck_time_sync_stop(2000) == ESP_OK);
+}
+
+static void test_join_timeout_then_retry_ack() {
+    reset();
+    assert(cyberdeck_time_sync_start() == ESP_OK);
+    cyberdeck_time_sync_boot_ready();
+    fake::suppress_retries = false;
+    ip(700);
+    bool pending = false;
+    {
+        std::unique_lock<std::mutex> lock(fake::m);
+        pending = fake::cv.wait_for(lock, std::chrono::seconds(2), [] { return fake::pending; });
+    }
+    check(pending, "worker must be blocked inside the HTTP request before stop");
+    const esp_err_t first = cyberdeck_time_sync_stop(20);
+    check(first != ESP_OK, "stop must time out joining a worker blocked in HTTP");
+    check(fake::task_deletions == 0, "worker must be retained on join timeout");
+    check(fake::stop_callback_removed, "callback is removed before the join");
+    finish();
+    const esp_err_t second = cyberdeck_time_sync_stop(2000);
+    check(second == ESP_OK, "retry must ACK after the worker exits");
+    check(fake::task_deletions == 1, "retry must join/delete the worker exactly once");
+}
+
+static void test_add_failure_rolls_back() {
+    reset();
+    {
+        std::lock_guard<std::mutex> l(fake::m);
+        fake::add_failures_remaining = 1;
+    }
+    const esp_err_t result = cyberdeck_time_sync_start();
+    check(result == ESP_ERR_NO_MEM, "add failure must return NO_MEM, never OK");
+    check(fake::callbacks_added == 0, "no callback may be registered when add fails");
+    check(fake::task_creations == 1, "the start must create exactly one worker");
+    check(fake::task_deletions == 1, "the add-failure rollback must join/delete that worker");
+    check(!fake::stop_callback_removed, "there was no callback to remove");
+    const esp_err_t stop_after = cyberdeck_time_sync_stop(1000);
+    check(stop_after == ESP_OK, "after the rollback the manager must be idle/stopped");
+}
+
+static void test_lazy_init_start_race() {
+    reset();
+    {
+        std::lock_guard<std::mutex> l(fake::m);
+        fake::lazy_mutex_barrier = true;
+        fake::lazy_mutex_entries = 0;
+    }
+    std::mutex gate_mutex;
+    std::condition_variable gate_cv;
+    int gate_entered = 0;
+    std::atomic<int> ok{0};
+    std::atomic<int> invalid{0};
+    std::atomic<int> other{0};
+    auto run = [&] {
+        /* Synchronize both threads BEFORE entering the real lazy-init call. */
+        {
+            std::unique_lock<std::mutex> gate(gate_mutex);
+            ++gate_entered;
+            gate_cv.notify_all();
+            gate_cv.wait(gate, [&] { return gate_entered == 2; });
+        }
+        const esp_err_t result = cyberdeck_time_sync_start();
+        if (result == ESP_OK)
+            ++ok;
+        else if (result == ESP_ERR_INVALID_STATE)
+            ++invalid;
+        else
+            ++other;
+    };
+    std::thread first(run);
+    std::thread second(run);
+    first.join();
+    second.join();
+    {
+        std::lock_guard<std::mutex> l(fake::m);
+        fake::lazy_mutex_barrier = false;
+    }
+    /* Both starts may return OK when the second observes phase=2 (idempotent);
+       the invariant is ONE task/callback and NO leaked lazy-init semaphore. */
+    check(ok.load() + invalid.load() == 2, "each concurrent first start must return OK or INVALID_STATE");
+    check(fake::mutex_creations.load() == 1,
+          "one successful task needs exactly ONE lazy-init context mutex (no second create/leak)");
+    check(fake::binary_creations.load() == 3,
+          "one successful task needs exactly 3 binaries: 1 lazy start_done + 1 wake + 1 quiesced; "
+          "the original double-create produces >=4 (second start_done/pair)");
+    check(fake::task_creations <= 1, "two concurrent first starts must not create two workers");
+    check(fake::callbacks_added <= 1, "two concurrent first starts must not register two callbacks");
+    if (fake::task_creations > 0) {
+        const esp_err_t stopped = cyberdeck_time_sync_stop(2000);
+        check(stopped == ESP_OK, "the winning first start must stop cleanly");
+        check(fake::task_deletions == fake::task_creations, "every created worker must be joined");
+    }
+    check(other.load() == 0, "a concurrent first start must return OK or INVALID_STATE");
+}
+
+int main(int argc, char **argv) {
+    if (argc > 1) {
+        const std::string mode = argv[1];
+        reset();
+        if (mode == "--remove-timeout") {
+            test_remove_timeout_then_retry_ack();
+        } else if (mode == "--join-timeout") {
+            test_join_timeout_then_retry_ack();
+        } else if (mode == "--add-failure") {
+            test_add_failure_rolls_back();
+        } else if (mode == "--lazy") {
+            test_lazy_init_start_race();
+        } else {
+            std::printf("FAIL: unknown mode %s\n", mode.c_str());
+            return 2;
+        }
+        return failures == 0 ? 0 : 1;
+    }
     /* TEST-TIME-STACK-01 is a structural contract: the runtime manifest must
        use the production 16384-byte stack and must not regress to 6144 bytes.
        TEST-TIME-01..09 are intentionally all exercised through the production
@@ -643,5 +871,42 @@ int main() {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     assert(fake::durable_calls == durable_calls_before_restart + 1 && fake::durable_successes == 1);
     assert(cyberdeck_time_sync_stop(1000) == ESP_OK);
+
+    /* Deterministic start×stop phase barrier: the stop enters phase=starting
+       while the start is blocked inside callback registration; the stop must
+       wait for start_done and then remove/join without freeing ctx.wake while
+       the start still uses it.  Both complete; final state returns to idle. */
+    reset();
+    {
+        std::lock_guard<std::mutex> l(fake::m);
+        fake::add_block = true;
+        fake::add_entered = false;
+        fake::add_release = false;
+    }
+    std::atomic<int> start_result{-1};
+    std::atomic<int> stop_result{-1};
+    std::thread phase_starter([&] { start_result.store(cyberdeck_time_sync_start()); });
+    {
+        std::unique_lock<std::mutex> l(fake::m);
+        fake::cv.wait_for(l, std::chrono::seconds(2), [] { return fake::add_entered; });
+    }
+    assert(fake::add_entered);
+    std::thread phase_stopper([&] { stop_result.store(cyberdeck_time_sync_stop(2000)); });
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    {
+        std::lock_guard<std::mutex> l(fake::m);
+        fake::add_release = true;
+        fake::add_block = false;
+    }
+    fake::cv.notify_all();
+    phase_starter.join();
+    phase_stopper.join();
+    assert(start_result.load() == ESP_OK);
+    assert(stop_result.load() == ESP_OK);
+    assert(fake::task_creations == 1 && fake::task_deletions == 1);
+    assert(fake::stop_callback_removed);
+    /* After the stop the next lifecycle is valid. */
+    assert(cyberdeck_time_sync_start() == ESP_OK);
+    assert(cyberdeck_time_sync_stop(2000) == ESP_OK);
     return 0;
 }

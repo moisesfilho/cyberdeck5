@@ -356,23 +356,35 @@ def check_serial_transitive_path(serial: str) -> None:
     require('req.type == "ui.type"' in device and "exec_ui_type" in device,
             "ui.type must dispatch to the text executor")
 
-    executor = function_body(serial, "void exec_ui_type(")
-    segmented = function_body(serial, "void inject_text_segmented(")
-    text = function_body(serial, "void inject_text(")
-    enter = function_body(serial, "void inject_enter()")
+    executor = function_body(serial, "dispatch_error exec_ui_type(")
+    segmented = function_body(
+        serial, "cyberdeck_serial_keyboard::status inject_text_segmented(")
+    text = function_body(serial, "cyberdeck_serial_keyboard::status inject_text(")
+    enter = function_body(serial, "cyberdeck_serial_keyboard::status inject_enter(")
     require("inject_text_segmented" in executor and "inject_enter" in executor,
             "ui.type must inject text and submit with Enter transitively")
-    require("inject_text(" in segmented,
-            "segmented injection must delegate to the bounded text injector")
-    confirmed = function_body(serial, "bool inject_confirmed(")
-    require("cyberdeck_keyboard_submit_reporting" in confirmed,
-            "serial injection must reach the physical-keyboard seam with reporting")
-    require("cyberdeck_keyboard_wait_delivered" in confirmed,
-            "serial injection must confirm consumption before the next event")
-    require("inject_confirmed(" in text,
-            "text injection must use the confirmed delivery helper")
-    require("inject_confirmed(" in enter,
-            "Enter injection must use the confirmed delivery helper")
+    require("dispatch_error::none" in executor and
+            "dispatch_error::fenced" in executor and
+            "dispatch_error::internal" in executor and
+            "const auto type_error = exec_ui_type(f.s);" in serial,
+            "ui.type must keep the typed dispatch_error result and consume it")
+    require("flow.type_segments" in segmented and "flow.type_segments" in text,
+            "segmented/text injection must use the confirmed keyboard session")
+    require("inject_special(LV_KEY_ENTER)" in enter,
+            "Enter injection must use the confirmed special-key session")
+    submit = function_body(
+        serial, "cyberdeck_serial_keyboard::submit_result serial_keyboard_submit(")
+    wait = function_body(
+        serial, "cyberdeck_serial_keyboard::delivery serial_keyboard_wait(")
+    require("cyberdeck_keyboard_submit_token_ex" in submit and
+            "cyberdeck_serial_keyboard::submit_result::rejected_fenced" in submit,
+            "serial submission must keep the typed fenced/invalid result")
+    require("cyberdeck_keyboard_wait_token" in wait and
+            "cyberdeck_serial_keyboard::delivery::timeout" in wait,
+            "serial delivery must wait for the keyboard token and keep timeout typed")
+    require("cyberdeck_keyboard_submit_reporting" not in serial and
+            "cyberdeck_keyboard_wait_delivered" not in serial,
+            "the retired reporting/wait helpers must not be reintroduced")
     require("screen_off_turn_off" not in strip_comments(serial) and
             "screen_off_set_timeout_minutes" not in strip_comments(serial),
             "screen state-changing commands must flow through ui.type, not a serial-only side channel")

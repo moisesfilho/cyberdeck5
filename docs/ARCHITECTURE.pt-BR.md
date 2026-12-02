@@ -811,3 +811,35 @@ em `tests/host/keymap/contracts/cyberdeck_ble_*.h`; alvos de teste
 `test_ble_store`, `test_ble_command_parse`, `test_ble_integration_contract`.
 O teardown de `nimble_port_freertos` não foi alterado nesta correção e permanece
 como follow-up dedicado.
+
+## W-runner: stop/retry do Wi-Fi e limite declarado do deadline
+
+O stop/retry saiu do `wifi_mgr.cpp` para `cyberdeck_wifi_stop_runner.{h,cpp}`
+(TU puro, host-testável), dirigido por portas ESP estreitas e tipadas montadas uma
+única vez em `wifi_mgr_stop`. `cyberdeck_wifi_lifecycle` permanece a única
+máquina de fases: o runner só chama `begin_stop`/`on_scan_lock`/`on_join`/
+`on_quiesce`/`finish_stop`. O start/rollback usa
+`cyberdeck_wifi_start_runner.{h,cpp}` na mesma família de portas e no mesmo seam.
+Todas as esperas do caminho de stop derivam do orçamento restante
+(lock de scan `min(cap, saldo)`, quiesce, joins, wipe com mutex e delete de
+timers); `portMAX_DELAY` é proibido no caminho.
+
+O deadline do stop limita apenas as esperas controladas pelo runner/adapters
+(lock de scan, quiesce de listeners, quiesce/join dos workers, wipe com mutex e
+delete de timers). Ele NAO limita a execucao de `esp_wifi_stop`,
+`esp_wifi_deinit`, `esp_netif_destroy`, `esp_event_loop_delete_default` nem o
+chaveamento de energia do radio, porque essas APIs nao expoem timeout nem ACK
+verificavel. Portanto `stopped` significa: todas as esperas do runner concluidas
+dentro do orcamento E todas as chamadas de teardown retornaram
+`confirmed`/`benign_absent`; nao e prova end-to-end de que driver/netif/event loop
+terminaram em tempo limitado.
+
+O start/rollback usa orçamento compartilhado de 10.000 ms
+(`cyberdeck_wifi_runner::k_max_budget_ms`), e uma falha consome apenas o saldo
+restante no rollback. A estabilização controlada do rail (500 ms), joins, wipe
+com mutex e remoção dos timers são debitados desse saldo. Falha controlada retém
+recursos e quarentena para retry explícito pelo stop; não há retry automático
+nem reboot. `xQueueReset` é verificado e, se falhar, não há resume, notify nem
+retorno de sucesso. Limitação B5 análoga: as chamadas hosted/ESP sem timeout e
+ACK verificáveis não estão cobertas pela garantia de prazo; o orçamento não é
+end-to-end e não prova duração do driver/hardware.

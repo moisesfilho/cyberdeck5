@@ -34,9 +34,25 @@ bool shell_is_regular_file(void *, std::string_view path) {
     return close(descriptor) == 0;
 }
 
+/* Production probe with an explicit uncertainty channel: only a failed close()
+ * is ambiguous (the FD may still be open).  Open/type failures keep the legacy
+ * "not a candidate" behaviour. */
+int shell_probe_regular_file(void *, std::string_view path) {
+    std::size_t size = 0;
+    const int descriptor = cyberdeck_local_shell_open_readonly("/sdcard", "/", path, k_max_file_bytes, size);
+    if (descriptor < 0)
+        return 0;
+    return close(descriptor) == 0 ? 1 : -1;
+}
+
+void report_uncertain_close(const listing_ops &ops) {
+    if (ops.uncertain_close != nullptr)
+        ops.uncertain_close(ops.uncertain_close_context);
+}
+
 bool complete_ops(const listing_ops &ops) {
     return ops.open_directory != nullptr && ops.read_directory != nullptr && ops.close_directory != nullptr &&
-           ops.is_regular_file != nullptr;
+           (ops.is_regular_file != nullptr || ops.probe_regular_file != nullptr);
 }
 
 bool has_sdcard_prefix(std::string_view path) {
@@ -68,8 +84,14 @@ void offer(image_directory &directory, std::string_view name) {
 } // namespace
 
 const listing_ops &default_listing_ops() {
-    static const listing_ops ops{nullptr, shell_open_directory, shell_read_directory, shell_close_directory,
-                                 shell_is_regular_file};
+    static const listing_ops ops{nullptr,
+                                 shell_open_directory,
+                                 shell_read_directory,
+                                 shell_close_directory,
+                                 shell_is_regular_file,
+                                 shell_probe_regular_file,
+                                 nullptr,
+                                 nullptr};
     return ops;
 }
 
@@ -172,14 +194,28 @@ bool list_images(std::string_view directory, image_directory &out, const listing
         const std::string path = join_image_path(directory, name);
         if (path.size() > k_max_path_bytes)
             continue;
-        if (!ops.is_regular_file(ops.context, path))
+        if (ops.probe_regular_file != nullptr) {
+            const int regular = ops.probe_regular_file(ops.context, path);
+            if (regular < 0) {
+                /* Close failed: the descriptor may still be open.  Report the
+                 * hazard and fail the whole scan without a partial page. */
+                report_uncertain_close(ops);
+                failed = true;
+                break;
+            }
+            if (regular == 0)
+                continue;
+        } else if (!ops.is_regular_file(ops.context, path)) {
             continue;
+        }
         if (!requested.empty() && name == requested)
             requested_seen = true;
         offer(out, name);
     }
-    if (ops.close_directory(ops.context, stream) != 0)
+    if (ops.close_directory(ops.context, stream) != 0) {
+        report_uncertain_close(ops);
         failed = true;
+    }
     if (failed) {
         out.clear();
         return false;

@@ -127,8 +127,10 @@ def violations(sources: dict[str, str]) -> Violations:
                   "enqueue must copy exactly the bounded name prefix bytes")
     found.require("xQueueSend(s_queue, &incoming, 0)" in enqueue,
                   "enqueue must never block: a full queue is refused")
-    found.require("!s_closing && s_queue != nullptr" in enqueue,
-                  "enqueue must check closing and the live queue under the lock")
+    found.require("!s_closing && !s_shutdown.load" in enqueue and
+                  "s_portal_paused.load" in enqueue and
+                  "s_queue != nullptr && xQueueSend" in enqueue,
+                  "enqueue must recheck both fences and the live queue under the lock")
 
     # --- delivery: lifecycle-gated callback with owned payload.
     found.before(deliver, "xSemaphoreTake(s_lifecycle_mutex", "if (!s_closing",
@@ -188,8 +190,9 @@ def violations(sources: dict[str, str]) -> Violations:
                   "teardown must join with a bounded deadline")
 
     # --- start/quiesce: idempotent restart, permanent shutdown fence.
-    found.require("if (s_shutdown.load(std::memory_order_acquire))\n        return false;" in start,
-                  "start must refuse after a permanent shutdown fence")
+    found.require("if (s_shutdown.load(std::memory_order_acquire) || s_portal_paused.load(std::memory_order_acquire))\n"
+                  "        return false;" in start,
+                   "start must refuse after a permanent shutdown fence")
     found.require("if (s_task != nullptr)" in start and "return running;" in start,
                   "start must be idempotent while the worker is alive")
     found.before(start, "xSemaphoreTake(s_stopped, 0)", "xTaskCreate(",
@@ -214,6 +217,19 @@ def violations(sources: dict[str, str]) -> Violations:
                   "the worker task must use the named stack budget")
     found.require("s_shutdown.store(true" in quiesce and "stop_worker(timeout_ms)" in quiesce,
                   "quiesce must fence shutdown before stopping the worker")
+    pause = body(worker, "bool pause_for_portal(")
+    resume = body(worker, "bool resume_after_portal()")
+    found.before(pause, "s_portal_paused.store(true", "stop_worker(timeout_ms)",
+                 "portal pause must fence new work before bounded join")
+    found.require("s_shutdown.store(true" not in pause,
+                  "portal pause must not set the poweroff fence")
+    found.require(enqueue.count("s_portal_paused.load") >= 2,
+                  "enqueue must reject portal pause both before and under the mutex")
+    for guard in ("s_portal_paused.load", "s_shutdown.load", "global_normal_access_ready()",
+                  "s_task == nullptr", "s_queue == nullptr", "s_callback == nullptr"):
+        found.require(guard in resume, f"resume must check {guard}")
+    found.require(worker.count("s_portal_paused.store(false") == 2,
+                  "only guarded resume branches may lift the portal pause")
 
     # --- display-task port: the only place the LVGL scheduling is spelled.
     post = body(port, "bool post(")
@@ -260,15 +276,32 @@ def violations(sources: dict[str, str]) -> Violations:
                   "the UI must start the worker with the confined host root")
     found.before(init, "cyberdeck_cat_worker_start(", "cyberdeck_completion_worker::start(",
                  "the shell worker must start after the cat worker composition point")
-    destroy = body(ui, "void destroy_ui_resource_handles()")
+    destroy = body(ui, "bool destroy_ui_resource_handles()")
+    found.require("bool destroy_ui_resource_handles()" in ui,
+                  "destroy_ui_resource_handles must keep the bool fail-closed signature")
+    found.require("wifi_remove_state_callback_bounded(on_wifi_state, nullptr, 0)" in destroy,
+                  "the UI must bounded-remove its Wi-Fi listener before any teardown")
+    found.require("if (wifi_listener_removed != ESP_OK)" in destroy and "return false;" in destroy,
+                  "a failed listener ACK must return false without partial teardown")
+    listener_guard = destroy[destroy.index("if (wifi_listener_removed != ESP_OK)"):
+                             destroy.index("/* Quiesce producers")]
+    found.require("return false;" in listener_guard,
+                  "failed listener removal must stop teardown in its own branch")
+    found.before(listener_guard, "return false;", "}",
+                 "failed listener removal must abort before leaving its branch")
+    found.before(destroy, "if (wifi_listener_removed != ESP_OK)", "s_keyboard_dispatch.stop();",
+                  "a failed listener ACK must abort before keyboard-dispatch teardown")
+    found.before(destroy, "if (wifi_listener_removed != ESP_OK)", "cyberdeck_completion_worker::teardown();",
+                  "a failed listener ACK must abort before completion-worker teardown")
     found.require("cyberdeck_completion_worker::teardown();" in destroy,
                   "destroy_ui_resource_handles must tear the worker down")
     found.before(destroy, "s_keyboard_dispatch.stop();",
                  "cyberdeck_completion_worker::teardown();",
                  "no completion delivery may outlive the stopped keyboard dispatch")
-    found.require("s_shell_app.apply_completion_result(completed.token, completed.items, "
-                  "completed.count,\n                                        completed.truncated);" in ui,
-                  "the LVGL callback must forward token, items, count and truncation")
+    found.require(
+        "s_shell_app.apply_completion_result(completed.token, completed.items, completed.count, "
+        "completed.truncated);" in ui,
+        "the LVGL callback must forward token, items, count and truncation")
     found.require("s_completion_worker_ready = false;" in ui,
                   "the UI must clear the ready flag on deinit")
 
@@ -340,6 +373,10 @@ MUTATIONS = [
 ]
 
 UI_MUTATIONS = [
+    ("failed listener ACK continues teardown",
+     "ui",
+     "        return false;\n    }\n    /* Quiesce producers before deleting their LVGL callback targets. */",
+     "    }\n    /* Quiesce producers before deleting their LVGL callback targets. */"),
     ("port ignores readiness",
      "ui",
      "return s_completion_worker_ready && cyberdeck_completion_worker::enqueue(request, token);",

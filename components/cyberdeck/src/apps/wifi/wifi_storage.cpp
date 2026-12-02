@@ -1,41 +1,41 @@
 #include "apps/wifi/wifi_storage.h"
-#include <fcntl.h>
-#include <sys/stat.h>
-#include <unistd.h>
-#include <stdio.h>
-#include <string.h>
-#include <errno.h>
+#include "bsp/esp-bsp.h"
 #include "esp_check.h"
 #include "esp_log.h"
-#include "bsp/esp-bsp.h"
 #include "platform/storage/cyberdeck_sd_io_coordinator.h"
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 static const char *TAG = "tab5_wifi_storage";
 
+
 static bool s_mounted = false;
 
-static void clear_secret(char *buffer, size_t size)
-{
-    if (buffer == NULL || size == 0) return;
+static void clear_secret(char *buffer, size_t size) {
+    if (buffer == NULL || size == 0)
+        return;
     volatile unsigned char *p = reinterpret_cast<volatile unsigned char *>(buffer);
-    while (size-- != 0) *p++ = 0;
+    while (size-- != 0)
+        *p++ = 0;
 }
 
-static void clear_saved_passwords(wifi_saved_list_t *list)
-{
-    if (list == NULL) return;
+static void clear_saved_passwords(wifi_saved_list_t *list) {
+    if (list == NULL)
+        return;
     for (int i = 0; i < WIFI_MAX_SAVED_NETWORKS; ++i) {
         clear_secret(list->items[i].password, sizeof(list->items[i].password));
     }
 }
 
-static bool ensure_directory(const char *path)
-{
+static bool ensure_directory(const char *path) {
     return mkdir(path, 0700) == 0 || errno == EEXIST;
 }
 
-static void migrate_file(const char *legacy_path, const char *new_path)
-{
+static void migrate_file(const char *legacy_path, const char *new_path) {
     if (access(new_path, F_OK) == 0 || access(legacy_path, F_OK) != 0) {
         return;
     }
@@ -46,8 +46,7 @@ static void migrate_file(const char *legacy_path, const char *new_path)
     }
 }
 
-static void migrate_legacy_files(void)
-{
+static void migrate_legacy_files(void) {
     if (!ensure_directory(CYBERDECK_CONFIG_DIR)) {
         return;
     }
@@ -58,10 +57,10 @@ static void migrate_legacy_files(void)
     migrate_file(CYBERDECK_LEGACY_SSH_DIR "/known_hosts", CYBERDECK_KNOWN_HOSTS_PATH);
 }
 
-esp_err_t wifi_storage_mount(void)
-{
+esp_err_t wifi_storage_mount(void) {
     auto lease = cyberdeck_sd_io::acquire_global(cyberdeck_sd_io::access::write);
-    if (!lease) return ESP_ERR_INVALID_STATE;
+    if (!lease)
+        return ESP_ERR_INVALID_STATE;
     if (s_mounted) {
         return ESP_OK;
     }
@@ -78,10 +77,10 @@ esp_err_t wifi_storage_mount(void)
     return ESP_OK;
 }
 
-esp_err_t wifi_storage_load_all(wifi_saved_list_t *list)
-{
+esp_err_t wifi_storage_load_all(wifi_saved_list_t *list) {
     auto lease = cyberdeck_sd_io::acquire_global(cyberdeck_sd_io::access::read);
-    if (!lease) return ESP_ERR_INVALID_STATE;
+    if (!lease)
+        return ESP_ERR_INVALID_STATE;
     if (list == NULL) {
         return ESP_ERR_INVALID_ARG;
     }
@@ -167,16 +166,17 @@ esp_err_t wifi_storage_load_all(wifi_saved_list_t *list)
 
     const bool read_ok = ferror(f) == 0;
     const bool closed = fclose(f) == 0;
-    if (!closed) cyberdeck_sd_io::record_global_persistence_failure();
+    if (!closed)
+        cyberdeck_sd_io::record_global_persistence_failure();
     clear_secret(line, sizeof(line));
     clear_secret(cur_pwd, sizeof(cur_pwd));
     return read_ok && closed ? ESP_OK : ESP_FAIL;
 }
 
-esp_err_t wifi_storage_save_all(const wifi_saved_list_t *list)
-{
+esp_err_t wifi_storage_save_all(const wifi_saved_list_t *list) {
     auto lease = cyberdeck_sd_io::acquire_global(cyberdeck_sd_io::access::write);
-    if (!lease) return ESP_ERR_INVALID_STATE;
+    if (!lease)
+        return ESP_ERR_INVALID_STATE;
     if (list == NULL) {
         return ESP_ERR_INVALID_ARG;
     }
@@ -196,16 +196,19 @@ esp_err_t wifi_storage_save_all(const wifi_saved_list_t *list)
     bool ok = true;
     for (int i = 0; i < list->count; i++) {
         // codeql[cpp/cleartext-storage-file]
-        if (fprintf(f, "ssid=%s\npassword=%s\n\n", list->items[i].ssid, list->items[i].password) < 0) ok = false;
+        if (fprintf(f, "ssid=%s\npassword=%s\n\n", list->items[i].ssid, list->items[i].password) < 0)
+            ok = false;
     }
-    if (fflush(f) != 0 || fsync(fd) != 0) ok = false;
-    if (fclose(f) != 0) ok = false;
-    if (!ok) cyberdeck_sd_io::record_global_persistence_failure();
+    if (fflush(f) != 0 || fsync(fd) != 0)
+        ok = false;
+    if (fclose(f) != 0)
+        ok = false;
+    if (!ok)
+        cyberdeck_sd_io::record_global_persistence_failure();
     return ok ? ESP_OK : ESP_FAIL;
 }
 
-esp_err_t wifi_storage_load(wifi_cfg_t *cfg)
-{
+esp_err_t wifi_storage_load(wifi_cfg_t *cfg) {
     if (cfg == NULL) {
         return ESP_ERR_INVALID_ARG;
     }
@@ -221,16 +224,14 @@ esp_err_t wifi_storage_load(wifi_cfg_t *cfg)
     return ESP_OK;
 }
 
-esp_err_t wifi_storage_save(const wifi_cfg_t *cfg)
-{
+esp_err_t wifi_storage_save(const wifi_cfg_t *cfg) {
     if (cfg == NULL) {
         return ESP_ERR_INVALID_ARG;
     }
     return wifi_storage_add_or_update(cfg->ssid, cfg->password);
 }
 
-esp_err_t wifi_storage_add_or_update(const char *ssid, const char *password)
-{
+esp_err_t wifi_storage_add_or_update(const char *ssid, const char *password) {
     if (ssid == NULL || ssid[0] == '\0') {
         return ESP_ERR_INVALID_ARG;
     }
@@ -271,8 +272,7 @@ esp_err_t wifi_storage_add_or_update(const char *ssid, const char *password)
     return err;
 }
 
-esp_err_t wifi_storage_remove(const char *ssid)
-{
+esp_err_t wifi_storage_remove(const char *ssid) {
     if (ssid == NULL || ssid[0] == '\0') {
         return ESP_ERR_INVALID_ARG;
     }
@@ -306,8 +306,7 @@ esp_err_t wifi_storage_remove(const char *ssid)
     return err;
 }
 
-bool wifi_storage_find(const char *ssid, char *out_password, size_t max_len)
-{
+bool wifi_storage_find(const char *ssid, char *out_password, size_t max_len) {
     if (ssid == NULL || ssid[0] == '\0') {
         return false;
     }

@@ -63,6 +63,13 @@ class application final : public cyberdeck_apps::application {
      * (its name/index/count come from the page that navigation reuses). */
     bool navigate(int direction, navigation_target *accepted = nullptr);
 
+    /* Internal orchestrator hook (portal handoff), never exposed to the shell
+     * or the UI: cancels the persistent worker and joins it with the same
+     * bounded budget used by stop() (200 ms). Returns false on timeout with all
+     * resources retained (the worker may still own the instance); the caller
+     * must then forbid ACTIVE. It never force-deletes the task. */
+    bool quiesce();
+
   private:
     struct job {
         std::array<char, k_max_path_bytes + 1> directory{};

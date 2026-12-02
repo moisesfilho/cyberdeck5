@@ -11,6 +11,8 @@ SESSION = ROOT / "components/cyberdeck/src/apps/shell/cyberdeck_shell_session.cp
 DISPATCH = ROOT / "components/cyberdeck/src/platform/input/cyberdeck_keyboard_dispatch.cpp"
 KEYMAP = ROOT / "components/cyberdeck/src/platform/input/tab5_keyboard_keys.cpp"
 KEYBOARD = ROOT / "components/cyberdeck/src/platform/input/tab5_keyboard.cpp"
+DISPATCH_H = ROOT / "components/cyberdeck/include/platform/input/cyberdeck_keyboard_dispatch.h"
+DISPATCH_PHYSICAL_H = ROOT / "components/cyberdeck/include/platform/input/cyberdeck_keyboard_dispatch_physical.h"
 
 
 def function_body(source: str, signature: str) -> str:
@@ -40,7 +42,9 @@ def require(condition: bool, message: str) -> None:
 def main() -> int:
     ui = UI.read_text(encoding="utf-8")
     dispatch = DISPATCH.read_text(encoding="utf-8")
-    submit = function_body(dispatch, "bool dispatcher::submit(")
+    # The producer keeps the enqueue/schedule/rollback logic in `submit_event`;
+    # the public `submit`/`submit_reporting` entries only choose the origin.
+    submit = function_body(dispatch, "submit_result submit_event(")
     process = function_body(dispatch, "void process_async(")
     discard = function_body(dispatch, "void discard_from_queue(")
 
@@ -74,8 +78,9 @@ def main() -> int:
             "async scheduling failure must remove the queued snapshot")
     require("report && s_done == nullptr" in submit,
             "a reporting submission must fail closed without the completion semaphore")
-    require("pending->report && s_done != nullptr" in process,
-            "the consumer must signal only events submitted with report")
+    require("pending != nullptr && pending->report" in process and
+            "report && s_done != nullptr" in process,
+            "the consumer must capture and signal only events submitted with report")
     require("xSemaphoreCreateBinary()" in dispatch,
             "the completion signal must be a binary semaphore")
     wait = function_body(dispatch, "bool dispatcher::wait_delivered(")
@@ -83,7 +88,7 @@ def main() -> int:
             "wait_delivered must bound the wait on the completion semaphore")
     require("xQueueReceive(s_queue" in discard and
             "pending_count < k_queue_capacity" in discard and
-            "if (pending[i] == rejected) continue" in discard,
+            re.search(r"if \(pending\[i\] == rejected\)\s*continue;", discard) is not None,
             "rollback must preserve bounded FIFO survivors")
     require("discard_from_queue(pending)" in process and
             "xSemaphoreGive(s_mutex)" in process and
@@ -93,13 +98,14 @@ def main() -> int:
             "async consumer must not take a nested display lock")
 
     producer = function_body(ui, "extern \"C\" bool cyberdeck_keyboard_submit_reporting(")
-    require("s_keyboard_dispatch.submit" in producer and
+    require("s_keyboard_dispatch.submit_reporting" in producer and
+            "::submit_physical(" not in producer and
             "execute_line" not in producer and "render_terminal" not in producer,
-            "public physical input must only submit a snapshot")
+            "the remote wrapper must only submit a reporting snapshot")
     wrapper = function_body(ui, "extern \"C\" void cyberdeck_keyboard_input(")
-    require("s_keyboard_dispatch.submit" in wrapper and
+    require("cyberdeck_keyboard_dispatch::submit_physical(" in wrapper and
             "cyberdeck_poweroff_pending()" in wrapper,
-            "the void keyboard entry point must keep the poweroff guard")
+            "the void keyboard entry point must be the physical origin entry and keep the poweroff guard")
     delivery = function_body(ui, "extern \"C\" bool cyberdeck_keyboard_wait_delivered(")
     require("s_keyboard_dispatch.wait_delivered" in delivery,
             "the UI must expose the bounded consumption wait")
@@ -179,6 +185,123 @@ def main() -> int:
             "no generic named-token normalization and no 'space' special case")
     require("s_event_callback(text, text_len, modifier, entry->ch)" in emit,
             "the callback must receive the normalized text for 'tab' and raw bytes otherwise")
+
+    # TEST-INPUT-FENCE-ORIGIN (NEG-INPUT-FENCE-01..06): unforgeable per-event
+    # origin, private physical entry with a single caller, remote wrappers and
+    # the selective drain groundwork.
+    dispatch_header = DISPATCH_H.read_text()
+    physical_header = DISPATCH_PHYSICAL_H.read_text()
+    require("enum class event_origin" in dispatch_header and
+            "event_origin origin, void *context" in dispatch_header,
+            "the dispatcher must carry a per-event origin to the async callback")
+    require("event_origin_origin" not in dispatch_header, "invalid origin token")
+    require(re.search(r"\bbool submit_physical\s*\(", dispatch_header) is None and
+            re.search(r"\bbool submit_physical\s*\(", physical_header) is not None,
+            "the physical origin entry must be declared in the private header only")
+    require("drain_remote_pending" in dispatch_header and "pending_info" in dispatch_header and
+            "drain_result" in dispatch_header,
+            "the selective drain/metadata API must be public for the future fence")
+    origin_parameters = re.findall(r"submit_reporting\(([^)]*)\)", dispatch_header)
+    require(origin_parameters and "event_origin" not in origin_parameters[0],
+            "the public submit API must never accept the origin from the caller")
+    for field in ("origin = origin;", "origin == event_origin::physical",
+                  "submit_event(event_origin::remote", "submit_event(event_origin::physical"):
+        require(field in dispatch, f"the dispatcher must assign/handle the origin internally: {field}")
+    require("origin, context);" in process,
+            "the async consumer must forward the recorded origin to the handler")
+    require("release_ticket(ticket)" in dispatch and "xSemaphoreGive(s_done)" in dispatch,
+            "the selective drain must release tickets and complete reported deliveries")
+    require("origin" in function_body(ui, "void on_keyboard_event("),
+            "the UI handler must accept the per-event origin (fence comes later)")
+    require("submit_physical" in function_body(ui, "extern \"C\" void cyberdeck_keyboard_input("),
+            "the physical wrapper must be the single submit_physical caller")
+    physical_callers = [path.name for path in
+                        (ROOT / "components/cyberdeck/src").rglob("*.cpp")
+                        if "submit_physical(" in path.read_text() and
+                        path.name != "cyberdeck_keyboard_dispatch.cpp"]
+    require(physical_callers == ["cyberdeck_ui.cpp"],
+            f"submit_physical must have exactly one production caller, found {physical_callers}")
+    physical_includers = {path.name for path in
+                          (ROOT / "components/cyberdeck/src").rglob("*.cpp")
+                          if "cyberdeck_keyboard_dispatch_physical.h" in path.read_text()}
+    require(physical_includers == {"cyberdeck_keyboard_dispatch.cpp", "cyberdeck_ui.cpp"},
+            f"the private physical header may be included only by the defining TU and the physical wrapper, "
+            f"found {sorted(physical_includers)}")
+    serial = (ROOT / "components/cyberdeck/src/apps/serial/cyberdeck_serial_bridge.cpp").read_text()
+    control = (ROOT / "components/cyberdeck/src/apps/control/cyberdeck_control_server.cpp").read_text()
+    require("submit_physical" not in serial and "submit_physical" not in control,
+            "remote callers must never use the physical origin entry")
+    require("cyberdeck_keyboard_submit_token" in serial and
+            "cyberdeck_keyboard_submit_reporting(" not in serial,
+            "the serial ingress migrated to the token API (D1-08)")
+    # D1-08 lifetime: the serial injection session must outlive a single call,
+    # otherwise a timeout token is retained in a temporary session and can never
+    # be released by the reaper (bounded backlog becomes meaningless).
+    require(not re.search(r"cyberdeck_serial_keyboard::session\s+serial_keyboard_session\s*\(", serial),
+            "serial_keyboard_session must not return a fresh session by value")
+    require(re.search(r"static\s+cyberdeck_serial_keyboard::session", serial) is not None,
+            "the bridge must own one persistent serial keyboard session")
+    require("auto flow = serial_keyboard_session();" not in serial,
+            "injection flows must bind the shared session by reference, not copy it")
+    require("cyberdeck_keyboard_submit_token_ex" in control and
+            "cyberdeck_keyboard_submit_reporting(" not in control,
+            "the HTTP worker migrated to its own token session")
+    # The physical wrapper itself must not be a public entry point: serial and
+    # /control include cyberdeck_ui.h, so a public cyberdeck_keyboard_input
+    # would let any remote TU forge event_origin::physical.
+    ui_header = (ROOT / "components/cyberdeck/include/platform/display/cyberdeck_ui.h").read_text()
+    require("cyberdeck_keyboard_input" not in ui_header,
+            "the physical-origin wrapper must not be declared in the public UI header")
+    for remote in (ROOT / "components/cyberdeck/src/apps/serial/cyberdeck_serial_bridge.cpp",
+                   ROOT / "components/cyberdeck/src/apps/control/cyberdeck_control_server.cpp"):
+        require("cyberdeck_keyboard_input(" not in remote.read_text(),
+                f"remote ingress must not call the physical wrapper: {remote.name}")
+
+    # NEG-INPUT-FENCE-03: the physical wrapper declaration lives ONLY in the
+    # private header, and only the physical hardware caller (app_main) includes
+    # it.  No other header declares it, so a remote TU cannot forge the origin.
+    physical_ingress_header = (ROOT / "components/cyberdeck/include/platform/input/"
+                               "cyberdeck_keyboard_physical_input.h")
+    require(physical_ingress_header.is_file(),
+            "the physical keyboard ingress must have a private header")
+    ingress_text = physical_ingress_header.read_text()
+    require(re.search(r"void\s+cyberdeck_keyboard_input\s*\(", ingress_text) is not None,
+            "the private header must declare the physical keyboard ingress")
+    declaring_headers = [path.as_posix() for base in
+                         (ROOT / "components/cyberdeck/include", ROOT / "main")
+                         for path in base.rglob("*.h")
+                         if re.search(r"void\s+cyberdeck_keyboard_input\s*\(", path.read_text())]
+    require(declaring_headers == [physical_ingress_header.as_posix()],
+            f"only the private header may declare the physical ingress, found {declaring_headers}")
+    including_tus = [path.as_posix() for path in
+                     (ROOT / "components/cyberdeck/src").rglob("*.cpp")]
+    including_tus += [path.as_posix() for path in (ROOT / "main").rglob("*.cpp")]
+    including_tus = [path for path in including_tus
+                     if "cyberdeck_keyboard_physical_input.h" in Path(path).read_text()]
+    require(including_tus == [(ROOT / "main/app_main.cpp").as_posix()],
+            f"only the physical hardware caller may include the private header, found {including_tus}")
+    def references_physical_wrapper(path: Path) -> bool:
+        text = path.read_text()
+        # A TU that only declares/defines the wrapper is not a caller, but a TU
+        # that declares it AND calls it (hand-declared extern "C" symbol) is.
+        occurrences = len(re.findall(r"\bcyberdeck_keyboard_input\b", text))
+        declarations = len(re.findall(r"void\s+cyberdeck_keyboard_input\s*\(", text))
+        return occurrences - declarations > 0
+
+    wrapper_callers = [path.as_posix() for path in
+                       (ROOT / "components/cyberdeck/src").rglob("*.cpp")]
+    wrapper_callers += [path.as_posix() for path in (ROOT / "main").rglob("*.cpp")]
+    wrapper_callers = [path for path in wrapper_callers
+                       if references_physical_wrapper(Path(path))]
+    require(wrapper_callers == [(ROOT / "main/app_main.cpp").as_posix()],
+            f"the physical wrapper must have a unique production caller, found {wrapper_callers}")
+    for remote in (ROOT / "components/cyberdeck/src/apps/serial/cyberdeck_serial_bridge.cpp",
+                   ROOT / "components/cyberdeck/src/apps/control/cyberdeck_control_server.cpp",
+                   ROOT / "components/cyberdeck/src/platform/power/cyberdeck_poweroff.cpp"):
+        remote_text = remote.read_text()
+        require("cyberdeck_keyboard_physical_input.h" not in remote_text and
+                "cyberdeck_keyboard_input(" not in remote_text,
+                f"remote/adjacent TU must not include or call the physical ingress: {remote.name}")
 
     print("PASS: keyboard async-dispatch contract")
     return 0

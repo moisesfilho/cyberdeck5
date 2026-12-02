@@ -1173,6 +1173,71 @@ void test_recoverable_error_keeps_key_ownership() {
 
 } // namespace
 
+struct uncertainty_probe {
+    int calls = 0;
+};
+
+bool g_probe_uncertain = false;
+
+int uncertain_close_directory(void *, DIR *directory) {
+    if (directory != nullptr)
+        (void)closedir(directory);
+    return -1; /* closed but reported as uncertain, as a failed closedir would */
+}
+
+int uncertain_probe(void *, std::string_view) {
+    return g_probe_uncertain ? -1 : 1;
+}
+
+void uncertain_close_counter(void *context) {
+    auto *probe = static_cast<uncertainty_probe *>(context);
+    ++probe->calls;
+}
+
+void test_close_uncertainty_is_reported_and_fails_scan() {
+    fixture files;
+    (void)files.write("a.bmp", 128);
+
+    /* closedir() failure: report the hazard, clear the page and fail the scan. */
+    uncertainty_probe closedir_probe{};
+    image::listing_ops ops = test_ops();
+    ops.close_directory = uncertain_close_directory;
+    ops.uncertain_close_context = &closedir_probe;
+    ops.uncertain_close = uncertain_close_counter;
+    image::image_directory listing{};
+    CHECK(!image::list_images("/", listing, ops));
+    CHECK_EQ(listing.count, 0u);
+    CHECK_EQ(closedir_probe.calls, 1);
+
+    /* Probe close() failure: same channel, no partial page and no skip that
+     * would hide the still-open descriptor. */
+    uncertainty_probe probe_failure{};
+    g_probe_uncertain = true;
+    ops = test_ops();
+    ops.probe_regular_file = uncertain_probe;
+    ops.uncertain_close_context = &probe_failure;
+    ops.uncertain_close = uncertain_close_counter;
+    image::image_directory probe_page{};
+    CHECK(!image::list_images("/", probe_page, ops));
+    CHECK_EQ(probe_page.count, 0u);
+    CHECK_EQ(probe_failure.calls, 1);
+    g_probe_uncertain = false;
+
+    /* A healthy probe keeps the normal behaviour: file listed, no hazard. */
+    uncertainty_probe healthy{};
+    ops = test_ops();
+    ops.probe_regular_file = uncertain_probe;
+    ops.uncertain_close_context = &healthy;
+    ops.uncertain_close = uncertain_close_counter;
+    image::image_directory healthy_page{};
+    CHECK(image::list_images("/", healthy_page, ops));
+    CHECK_EQ(healthy_page.count, 1u);
+    CHECK_EQ(healthy.calls, 0);
+
+    /* Production default supplies the uncertainty-aware probe. */
+    CHECK(image::default_listing_ops().probe_regular_file != nullptr);
+}
+
 int main() {
     test_path_validation();
     test_listing_is_sorted_and_filtered();
@@ -1191,6 +1256,7 @@ int main() {
     test_clamped_steps_and_indicator();
     test_key_ownership();
     test_recoverable_error_keeps_key_ownership();
+    test_close_uncertainty_is_reported_and_fails_scan();
     std::printf("test_image_list: %d checks, %d failures\n", checks, failures);
     return failures == 0 ? 0 : 1;
 }

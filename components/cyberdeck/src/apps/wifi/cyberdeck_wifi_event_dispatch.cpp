@@ -57,9 +57,9 @@ void event_dispatch::on_connected(std::uint64_t token, const char *ssid)
     }
 }
 
-bool event_dispatch::on_got_ip(const got_ip_event_data &event_data, const connection_config &config)
+admission_result event_dispatch::admit_got_ip(const got_ip_event_data &event_data, const connection_config &config)
 {
-    if (!m_initialized) return false;
+    if (!m_initialized) return admission_result::unavailable;
     /* The first GOT_IP establishes the generation.  Thereafter an event is
      * accepted only for that exact generation: accepting a larger token here
      * would let a reordered/future callback replace the current connection. */
@@ -70,19 +70,24 @@ bool event_dispatch::on_got_ip(const got_ip_event_data &event_data, const connec
         m_has_active_connection = true;
         m_bootstrap_consumed = true;
         copy_bounded(m_active_ssid, config.ssid);
-    } else if (!m_has_active_connection || config.token != m_active_token) return false;
+    } else if (!m_has_active_connection || config.token != m_active_token) return admission_result::stale;
     ip_snapshot item{};
     item.token = config.token;
     item.ip = event_data.ip;
     copy_bounded(item.ssid, config.ssid);
     copy_bounded(item.password, config.password);
     for (std::size_t i = 0, p = m_head; i < m_count; ++i, p = (p + 1) % queue_capacity)
-        if (same_ssid(m_queue[p].snapshot, item)) return false;
-    if (m_count == queue_capacity) return false;
+        if (same_ssid(m_queue[p].snapshot, item)) return admission_result::duplicate;
+    if (m_count == queue_capacity) return admission_result::full;
     m_queue[m_tail] = {action_kind::persist, item};
     m_tail = (m_tail + 1) % queue_capacity;
     ++m_count;
-    return true;
+    return admission_result::accepted;
+}
+
+bool event_dispatch::on_got_ip(const got_ip_event_data &event_data, const connection_config &config)
+{
+    return admit_got_ip(event_data, config) == admission_result::accepted;
 }
 
 void event_dispatch::on_lost_ip(std::uint64_t token, const char *ssid)

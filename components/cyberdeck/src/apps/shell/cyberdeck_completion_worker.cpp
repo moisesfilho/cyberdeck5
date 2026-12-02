@@ -48,6 +48,7 @@ SemaphoreHandle_t s_lifecycle_mutex = nullptr;
 SemaphoreHandle_t s_stopped = nullptr;
 bool s_closing = false;
 std::atomic<bool> s_shutdown{false};
+std::atomic<bool> s_portal_paused{false};
 std::atomic<bool> s_delivery_disabled{false};
 char s_host_root[cyberdeck_shell_completion::k_max_directory_bytes + 1] = {};
 callback s_callback = nullptr;
@@ -191,7 +192,7 @@ bool stop_worker(unsigned timeout_ms) {
 bool start(const char *host_root, callback deliver, void *context) {
     if (host_root == nullptr || deliver == nullptr)
         return false;
-    if (s_shutdown.load(std::memory_order_acquire))
+    if (s_shutdown.load(std::memory_order_acquire) || s_portal_paused.load(std::memory_order_acquire))
         return false;
     if (std::strlen(host_root) >= sizeof(s_host_root))
         return false;
@@ -203,7 +204,7 @@ bool start(const char *host_root, callback deliver, void *context) {
         return false;
     if (xSemaphoreTake(s_lifecycle_mutex, portMAX_DELAY) != pdTRUE)
         return false;
-    if (s_shutdown.load(std::memory_order_acquire)) {
+    if (s_shutdown.load(std::memory_order_acquire) || s_portal_paused.load(std::memory_order_acquire)) {
         xSemaphoreGive(s_lifecycle_mutex);
         return false;
     }
@@ -238,7 +239,8 @@ bool start(const char *host_root, callback deliver, void *context) {
 }
 
 bool enqueue(const cyberdeck_shell_completion::request &request, std::uint64_t token) {
-    if (token == 0 || s_shutdown.load(std::memory_order_acquire) || s_delivery_disabled.load(std::memory_order_acquire))
+    if (token == 0 || s_shutdown.load(std::memory_order_acquire) ||
+        s_portal_paused.load(std::memory_order_acquire) || s_delivery_disabled.load(std::memory_order_acquire))
         return false;
     if (s_lifecycle_mutex == nullptr || request.directory.empty() || request.directory.front() != '/' ||
         request.directory.size() > cyberdeck_shell_completion::k_max_directory_bytes ||
@@ -251,7 +253,10 @@ bool enqueue(const cyberdeck_shell_completion::request &request, std::uint64_t t
     incoming.token = token;
     if (xSemaphoreTake(s_lifecycle_mutex, portMAX_DELAY) != pdTRUE)
         return false;
-    const bool accepted = !s_closing && s_queue != nullptr && xQueueSend(s_queue, &incoming, 0) == pdTRUE;
+    const bool accepted = !s_closing && !s_shutdown.load(std::memory_order_acquire) &&
+                          !s_portal_paused.load(std::memory_order_acquire) &&
+                          !s_delivery_disabled.load(std::memory_order_acquire) &&
+                          s_queue != nullptr && xQueueSend(s_queue, &incoming, 0) == pdTRUE;
     xSemaphoreGive(s_lifecycle_mutex);
     return accepted;
 }
@@ -259,6 +264,33 @@ bool enqueue(const cyberdeck_shell_completion::request &request, std::uint64_t t
 bool quiesce(unsigned timeout_ms) {
     s_shutdown.store(true, std::memory_order_release);
     return stop_worker(timeout_ms);
+}
+
+bool pause_for_portal(unsigned timeout_ms) {
+    s_portal_paused.store(true, std::memory_order_release);
+    return stop_worker(timeout_ms);
+}
+
+bool resume_after_portal() {
+    /* Nothing paused: idempotent success, so a close attempt that never reached
+     * this owner is not reported as an incomplete restoration. */
+    if (!s_portal_paused.load(std::memory_order_acquire))
+        return true;
+    if (s_shutdown.load(std::memory_order_acquire) || !cyberdeck_sd_io::global_normal_access_ready())
+        return false;
+    if (s_lifecycle_mutex == nullptr) {
+        s_portal_paused.store(false, std::memory_order_release);
+        return true;
+    }
+    if (xSemaphoreTake(s_lifecycle_mutex, pdMS_TO_TICKS(1000)) != pdTRUE)
+        return false;
+    const bool stopped = s_task == nullptr && s_queue == nullptr && s_callback == nullptr &&
+                         !s_shutdown.load(std::memory_order_acquire) &&
+                         cyberdeck_sd_io::global_normal_access_ready();
+    if (stopped)
+        s_portal_paused.store(false, std::memory_order_release);
+    xSemaphoreGive(s_lifecycle_mutex);
+    return stopped;
 }
 
 void teardown() {
@@ -277,6 +309,12 @@ bool enqueue(const cyberdeck_shell_completion::request &, std::uint64_t) {
 }
 bool quiesce(unsigned) {
     return true;
+}
+bool pause_for_portal(unsigned) {
+    return false;
+}
+bool resume_after_portal() {
+    return false;
 }
 void teardown() {}
 

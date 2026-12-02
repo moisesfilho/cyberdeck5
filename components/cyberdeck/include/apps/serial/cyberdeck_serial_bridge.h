@@ -63,7 +63,8 @@
  *
  * Continuam disponiveis com a tela apagada (nao tocam a arvore ativa):
  * ping, sys.info, sys.safe_mode.clear, ui.echo, wifi.status, wifi.scan,
- * events.read e fs.write, alem dos dois comandos de saida da protecao: *   - screen.status -> {"ok":true,"off":<bool>}  (`screen_off_is_active()`)
+ * events.read e fs.write, alem dos dois comandos de saida da protecao: *   - screen.status -> {"ok":true,"off":<bool>}
+ * (`screen_off_is_active()`)
  *   - screen.wake   -> {"ok":true,"woke":<bool>} (`screen_off_turn_on()` so
  *     quando a tela estava apagada; `woke` indica que houve religamento)
  * Ambos leem `screen_off_is_active()` e, no wake, executam
@@ -74,7 +75,12 @@
  * Os comandos que MUDAM a protecao (`screen on|off|timeout`) continuam
  * exclusivos do shell, via `ui.type`; a ponte nao tem side channel para eles.
  */
-namespace cyberdeck_music { struct diagnostics_snapshot; struct trace_page; struct snapshot; struct scan_measurements; }
+namespace cyberdeck_music {
+struct diagnostics_snapshot;
+struct trace_page;
+struct snapshot;
+struct scan_measurements;
+} // namespace cyberdeck_music
 namespace cyberdeck_serial {
 
 /* Limites do protocolo (contrato fixado pelos testes host). */
@@ -104,6 +110,8 @@ enum class dispatch_error {
     io_error,
     screen_off,
     player_not_running,
+    /* D1-08: injecao de teclado negada/cancelada pelo fence de input. */
+    fenced,
 };
 
 struct request {
@@ -229,25 +237,22 @@ std::size_t screen_bmp_size(int width, int height);
 /* Faixa de linhas [start, end) de um chunk de altura, em passos de
  * k_screen_chunk_bytes/4 linhas (256). API auxiliar: o chunking do dump e
  * por BYTES do BMP, nao por linha. */
-bool screen_chunk_bounds(int height, std::uint32_t chunk_index, std::uint32_t *out_start,
-                         std::uint32_t *out_end);
+bool screen_chunk_bounds(int height, std::uint32_t chunk_index, std::uint32_t *out_start, std::uint32_t *out_end);
 
 /* Prepara a sessao de dump: valida dimensoes/pixel_count, monta o BMP
  * bottom-up conforme biHeight positivo e publica total/crc/chunks.
  * Uma falha NAO destrói a sessao ativa anterior. */
-bool screen_dump_init(const char *rid, int width, int height, const std::uint16_t *rgb565,
-                      std::size_t pixel_count, std::size_t *out_total_bmp_bytes,
-                      std::uint32_t *out_total_crc, std::uint32_t *out_total_chunks);
+bool screen_dump_init(const char *rid, int width, int height, const std::uint16_t *rgb565, std::size_t pixel_count,
+                      std::size_t *out_total_bmp_bytes, std::uint32_t *out_total_crc, std::uint32_t *out_total_chunks);
 bool screen_dump_init_strided(const char *rid, int width, int height, const std::uint16_t *rgb565,
                               std::size_t source_stride_bytes, std::size_t source_bytes,
                               std::size_t *out_total_bmp_bytes, std::uint32_t *out_total_crc,
                               std::uint32_t *out_total_chunks);
 inline bool screen_dump_init(const std::string &rid, int width, int height, const std::uint16_t *rgb565,
-                             std::size_t pixel_count, std::size_t *out_total_bmp_bytes,
-                             std::uint32_t *out_total_crc, std::uint32_t *out_total_chunks)
-{
-    return screen_dump_init(rid.c_str(), width, height, rgb565, pixel_count, out_total_bmp_bytes,
-                            out_total_crc, out_total_chunks);
+                             std::size_t pixel_count, std::size_t *out_total_bmp_bytes, std::uint32_t *out_total_crc,
+                             std::uint32_t *out_total_chunks) {
+    return screen_dump_init(rid.c_str(), width, height, rgb565, pixel_count, out_total_bmp_bytes, out_total_crc,
+                            out_total_chunks);
 }
 
 /* Devolve o slice [idx*1024, ...) da sessao ativa. rid deve casar; indice
@@ -255,9 +260,7 @@ inline bool screen_dump_init(const std::string &rid, int width, int height, cons
 bool screen_dump_get_chunk(const char *rid, std::uint32_t chunk_index, std::vector<std::uint8_t> &out_bytes,
                            std::uint32_t &out_crc, bool &out_is_last);
 inline bool screen_dump_get_chunk(const std::string &rid, std::uint32_t chunk_index,
-                                  std::vector<std::uint8_t> &out_bytes, std::uint32_t &out_crc,
-                                  bool &out_is_last)
-{
+                                  std::vector<std::uint8_t> &out_bytes, std::uint32_t &out_crc, bool &out_is_last) {
     return screen_dump_get_chunk(rid.c_str(), chunk_index, out_bytes, out_crc, out_is_last);
 }
 
@@ -270,12 +273,12 @@ inline bool screen_dump_get_chunk(const std::string &rid, std::uint32_t chunk_in
  * removido (CRLF/LF produzem a mesma linha). NUL nao trunca. Linha que
  * exceder k_max_ndjson_line e descartada ate o proximo `\n`. */
 class LineAssembler {
-public:
+  public:
     void feed(const char *data, std::size_t len);
     bool next_line(std::string &out);
     void reset();
 
-private:
+  private:
     std::string m_buf;
     std::deque<std::string> m_lines;
     bool m_discarding = false;
@@ -295,6 +298,8 @@ bool extract_envelope(const std::string &line, std::string &envelope);
  * driver USB Serial-JTAG e inicia a task da ponte. Retorno false em falha. */
 bool bridge_start(void);
 bool bridge_stop(std::uint32_t timeout_ms);
+/* D2b-1: shutdown sticky (poweroff); nao reabre admissao de clique. */
+bool bridge_quiesce_for_shutdown(std::uint32_t timeout_ms);
 #endif
 
 } // namespace cyberdeck_serial

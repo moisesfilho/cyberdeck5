@@ -4,14 +4,17 @@
 
 namespace cyberdeck_wifi_survey_export {
 
-enum class admission_result { accepted, missing_confirmation, expired, full, unavailable };
+enum class admission_result { accepted, missing_confirmation, expired, full, unavailable, cancelled };
 enum class completion_result { ignored, published, failed };
 
 class port {
   public:
     virtual ~port() = default;
     virtual admission_result admit(std::uint32_t token, bool masked) = 0;
-    virtual void commit(std::uint32_t token) = 0;
+    /* true = the start gate was released and the job is in flight; false = the
+     * fence won the race, so the job will never persist and the token is
+     * terminal. */
+    virtual bool commit(std::uint32_t token) = 0;
 };
 
 class controller {

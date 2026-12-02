@@ -5,6 +5,7 @@
 #include "platform/sensors/battery_protection.h"
 #include "platform/sensors/cyberdeck_battery_json.h"
 #include "platform/usb/cyberdeck_usb_audio_host.h"
+#include "platform/storage/cyberdeck_sd_io_coordinator.h"
 
 #include <errno.h>
 #include <netinet/in.h>
@@ -35,8 +36,12 @@ static SemaphoreHandle_t s_ready = NULL;
 static SemaphoreHandle_t s_quiesced = NULL;
 static std::atomic<TaskHandle_t> s_task{NULL};
 static std::atomic<bool> s_stop_requested{false};
-static bool s_quarantined = false;
+static std::atomic<bool> s_quarantined{false};
 static std::atomic<bool> s_stop_failed{false};
+/* Fail-closed admission fence for the portal handoff. Only the verified
+ * restoration path may reopen it; never a route, UI action or serial command. */
+static std::atomic<bool> s_normal_admission_closed{false};
+static std::atomic<bool> s_portal_http_stop_verified{false};
 
 constexpr size_t k_control_queue_depth = 8;
 constexpr uint32_t k_task_stack_bytes = 6144;
@@ -209,6 +214,10 @@ static esp_err_t usb_audio_handler(httpd_req_t *req);
 
 static esp_err_t start_server(void)
 {
+    /* A sticky stop failure means the old listener/task may still be alive:
+     * never reuse or restart the service in that state. */
+    if (s_stop_failed.load(std::memory_order_acquire)) return ESP_FAIL;
+    if (s_normal_admission_closed.load(std::memory_order_acquire)) return ESP_ERR_INVALID_STATE;
     if (s_server != NULL) return ESP_OK;
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     config.server_port = 80;
@@ -348,8 +357,15 @@ static void screenshot_control_task(void *)
             vTaskDelete(NULL);
         }
         if (item.status.has_ip && item.enabled) {
+            /* Serialized with close_admission()/stop_server(): a queued Wi-Fi
+             * snapshot that was enqueued before the fence can never start the
+             * listener after it, and an in-flight start is either stopped by
+             * close_admission or refused here under the same mutex. */
+            if (s_request_mutex != NULL) (void)xSemaphoreTake(s_request_mutex, portMAX_DELAY);
             const esp_err_t err = start_server();
-            if (err != ESP_OK) ESP_LOGE(TAG, "could not start /screenshot: %s", esp_err_to_name(err));
+            if (s_request_mutex != NULL) xSemaphoreGive(s_request_mutex);
+            if (err != ESP_OK && err != ESP_ERR_INVALID_STATE)
+                ESP_LOGE(TAG, "could not start /screenshot: %s", esp_err_to_name(err));
         } else {
             if (s_request_mutex != NULL) {
                 (void)xSemaphoreTake(s_request_mutex, portMAX_DELAY);
@@ -364,7 +380,10 @@ static void screenshot_control_task(void *)
 
 esp_err_t screenshot_server_init(void)
 {
-    if (s_quarantined) return ESP_ERR_INVALID_STATE;
+    /* Sticky failure wins over quarantine: the previous httpd_stop() failed, so
+     * there is no verified absence of the old listener/task. */
+    if (s_stop_failed.load(std::memory_order_acquire)) return ESP_FAIL;
+    if (s_quarantined.load(std::memory_order_acquire)) return ESP_ERR_INVALID_STATE;
     if (s_request_mutex == NULL) s_request_mutex = xSemaphoreCreateMutex();
     if (s_control_queue == NULL) s_control_queue = xQueueCreate(k_control_queue_depth, sizeof(control_item));
     if (s_ready == NULL) s_ready = xSemaphoreCreateBinary();
@@ -376,6 +395,8 @@ esp_err_t screenshot_server_init(void)
 
 esp_err_t screenshot_server_start(void)
 {
+    if (s_stop_failed.load(std::memory_order_acquire)) return ESP_FAIL;
+    if (s_normal_admission_closed.load(std::memory_order_acquire)) return ESP_ERR_INVALID_STATE;
     const esp_err_t init_result = screenshot_server_init();
     if (init_result != ESP_OK) return init_result;
     /* O canal de comandos e opcional: sem chave/NVS as rotas respondem
@@ -396,23 +417,85 @@ esp_err_t screenshot_server_start(void)
         s_stop_requested.store(true, std::memory_order_release);
         control_item stop = {.kind = control_kind::stop, .status = {}, .enabled = false};
         (void)xQueueSend(s_control_queue, &stop, 0);
-        s_quarantined = true;
+        s_quarantined.store(true, std::memory_order_release);
         return ESP_ERR_TIMEOUT;
     }
+    /* The fence may have been set while this start was in flight: refuse and
+     * join the worker that was just created, so a refused start never leaves a
+     * listener or a control task behind. */
+    if (s_normal_admission_closed.load(std::memory_order_acquire)) {
+        s_stop_requested.store(true, std::memory_order_release);
+        control_item stop = {.kind = control_kind::stop, .status = {}, .enabled = false};
+        (void)xQueueSend(s_control_queue, &stop, 0);
+        if (xSemaphoreTake(s_quiesced, pdMS_TO_TICKS(1000)) != pdTRUE) {
+            s_quarantined.store(true, std::memory_order_release);
+            return ESP_ERR_TIMEOUT;
+        }
+        return ESP_ERR_INVALID_STATE;
+    }
     return ESP_OK;
+}
+
+esp_err_t screenshot_server_close_normal_admission(void)
+{
+    if (s_quarantined.load(std::memory_order_acquire)) return ESP_ERR_INVALID_STATE;
+    /* Publish the fence first: any later start entry point fails closed even
+     * before it can take the quiescence mutex. */
+    s_normal_admission_closed.store(true, std::memory_order_release);
+    s_portal_http_stop_verified.store(false, std::memory_order_release);
+    if (s_request_mutex != NULL) (void)xSemaphoreTake(s_request_mutex, portMAX_DELAY);
+    stop_server();
+    if (s_request_mutex != NULL) xSemaphoreGive(s_request_mutex);
+    if (s_stop_failed.load(std::memory_order_acquire)) return ESP_FAIL;
+    /* stop_server() only clears s_server on success; verify the absence. */
+    return s_server == NULL ? ESP_OK : ESP_FAIL;
+}
+
+bool screenshot_server_normal_admission_closed(void)
+{
+    return s_normal_admission_closed.load(std::memory_order_acquire);
+}
+
+esp_err_t screenshot_server_reopen_normal_admission(void)
+{
+    if (s_quarantined.load(std::memory_order_acquire) ||
+        s_stop_failed.load(std::memory_order_acquire))
+        return ESP_ERR_INVALID_STATE;
+    if (s_request_mutex != NULL) (void)xSemaphoreTake(s_request_mutex, portMAX_DELAY);
+    const bool ready = s_normal_admission_closed.load(std::memory_order_acquire) &&
+                       s_portal_http_stop_verified.load(std::memory_order_acquire) &&
+                       cyberdeck_sd_io::global_normal_access_ready() &&
+                       s_task.load(std::memory_order_acquire) == NULL && s_server == NULL &&
+                       !s_quarantined.load(std::memory_order_acquire) &&
+                       !s_stop_failed.load(std::memory_order_acquire);
+    if (ready) {
+        s_normal_admission_closed.store(false, std::memory_order_release);
+        s_portal_http_stop_verified.store(false, std::memory_order_release);
+    }
+    if (s_request_mutex != NULL) xSemaphoreGive(s_request_mutex);
+    return ready ? ESP_OK : ESP_ERR_INVALID_STATE;
 }
 
 esp_err_t screenshot_server_stop(uint32_t timeout_ms)
 {
     if (s_stop_failed.load(std::memory_order_acquire)) return ESP_FAIL;
-    if (s_quarantined) return ESP_ERR_INVALID_STATE;
+    if (s_quarantined.load(std::memory_order_acquire)) return ESP_ERR_INVALID_STATE;
     /* O canal de comandos para antes do HTTP: a fila de injecao e drenada sem
      * entregar entrada residual enquanto a UI/servidor sao desmontados. Cada
      * etapa recebe metade do orcamento para o total ficar dentro do timeout. */
     const uint32_t control_budget = timeout_ms / 2;
     const esp_err_t control_result = cyberdeck_control::stop(control_budget);
-    if (s_task.load(std::memory_order_acquire) == NULL)
+    if (s_task.load(std::memory_order_acquire) == NULL) {
+        /* No worker: still verify that no listener survived, and report the
+         * failure instead of claiming a clean stop. */
+        if (s_request_mutex != NULL) (void)xSemaphoreTake(s_request_mutex, portMAX_DELAY);
+        stop_server();
+        if (s_request_mutex != NULL) xSemaphoreGive(s_request_mutex);
+        if (s_stop_failed.load(std::memory_order_acquire) || s_server != NULL) return ESP_FAIL;
+        if (control_result == ESP_OK && s_normal_admission_closed.load(std::memory_order_acquire))
+            s_portal_http_stop_verified.store(true, std::memory_order_release);
         return control_result == ESP_OK ? ESP_OK : control_result;
+    }
     s_stop_requested.store(true, std::memory_order_release);
     control_item stop = {.kind = control_kind::stop, .status = {}, .enabled = false};
     /* A full queue is still safe: stop_requested makes the task terminate on
@@ -420,10 +503,20 @@ esp_err_t screenshot_server_stop(uint32_t timeout_ms)
     (void)xQueueSend(s_control_queue, &stop, 0);
     if (xSemaphoreTake(s_quiesced, pdMS_TO_TICKS(timeout_ms - control_budget)) != pdTRUE) {
         /* Never delete a task which may still own HTTPD, the queue or mutex. */
-        s_quarantined = true;
+        s_quarantined.store(true, std::memory_order_release);
         return ESP_ERR_TIMEOUT;
     }
     if (s_stop_failed.load(std::memory_order_acquire)) return ESP_FAIL;
+    /* The worker and listener must both be gone for a verified stop. */
+    if (s_server != NULL) {
+        if (s_request_mutex != NULL) (void)xSemaphoreTake(s_request_mutex, portMAX_DELAY);
+        stop_server();
+        if (s_request_mutex != NULL) xSemaphoreGive(s_request_mutex);
+        if (s_stop_failed.load(std::memory_order_acquire) || s_server != NULL) return ESP_FAIL;
+    }
+    if (s_task.load(std::memory_order_acquire) != NULL) return ESP_FAIL;
+    if (control_result == ESP_OK && s_normal_admission_closed.load(std::memory_order_acquire))
+        s_portal_http_stop_verified.store(true, std::memory_order_release);
     return control_result;
 }
 
@@ -440,7 +533,9 @@ esp_err_t screenshot_server_set_display_port(screenshot_capture_fn capture,
 
 void screenshot_server_wifi_state(const wifi_status_t *status, bool enabled, void *)
 {
-    if (status == NULL || s_control_queue == NULL || s_stop_requested.load(std::memory_order_acquire)) return;
+    if (status == NULL || s_control_queue == NULL || s_stop_requested.load(std::memory_order_acquire) ||
+        s_normal_admission_closed.load(std::memory_order_acquire))
+        return;
     control_item item = {.kind = control_kind::wifi_snapshot, .status = *status, .enabled = enabled};
     (void)xQueueSend(s_control_queue, &item, 0);
 }

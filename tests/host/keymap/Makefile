@@ -234,7 +234,7 @@ BLE_STATE_BIN := test_ble_state_machine_bin
 BLE_EVENTS_BIN := test_ble_event_dispatch_bin
 BLE_STORE_BIN := test_ble_store_bin
 BLE_COMMAND_BIN := test_ble_command_parse_bin
-BINS := test_shell_help_bin test_shell_app_bin test_keymap_bin test_shell_utils_bin test_history_bin test_keyboard_event_bin test_event_log_recent_bin test_event_log_shim test_wifi_indicator_state_bin test_wifi_icon_layout_bin test_wifi_menu_bin test_wifi_state_machine_bin test_clock_formatter_bin test_screen_protection_bin test_terminal_filter_bin test_terminal_scrollback_bin test_edit_line_bin test_editor_model_bin test_net_coordinator_bin test_ssh_line_composer_bin test_screenshot_bmp_bin test_control_protocol_bin test_control_upload_protocol_bin test_wifi_event_dispatch_bin test_wifi_persistence_queue_bin test_wifi_persistence_coordination_bin test_local_shell_bin test_save_sidecar_recovery test_cat_multiline_bin test_help_unification_bin test_orientation_bin $(WIFI_AUDIT_BIN) test_wifi_audit_persistence_bin test_wifi_audit_save_bin test_wifi_survey_bin test_wifi_survey_export_controller test_serial_ndjson_dispatch_bin test_serial_screen_guard_bin test_screen_off_active_bin test_serial_screen_dump_bin test_serial_ui_dump_bin test_serial_cli_tolerance_bin test_serial_sysinfo_wifi_bin test_serial_term_dump_bin test_fs_write_dispatch_bin $(BLE_TYPES_BIN) $(BLE_STATE_BIN) $(BLE_EVENTS_BIN) $(BLE_STORE_BIN) $(BLE_COMMAND_BIN) test_shell_session_bin test_app_runtime_bin test_runtime_sdk_bin test_storage_facade_bin test_phase9_capabilities_bin test_cat_worker_bin test_ble_background_bin test_keyboard_dispatch_bin test_display_views_bin test_demo_app_bin test_window_manager_bin test_recovery_policy_bin test_recovery_runtime_bin test_time_sync_bin $(BATTERY_PROTECTION_BIN) test_shell_completion_bin
+BINS := test_shell_help_bin test_shell_app_bin test_keymap_bin test_shell_utils_bin test_history_bin test_keyboard_event_bin test_event_log_recent_bin test_event_log_shim test_wifi_indicator_state_bin test_wifi_icon_layout_bin test_wifi_menu_bin test_wifi_state_machine_bin test_clock_formatter_bin test_screen_protection_bin test_terminal_filter_bin test_terminal_scrollback_bin test_edit_line_bin test_editor_model_bin test_net_coordinator_bin test_ssh_line_composer_bin test_screenshot_bmp_bin test_control_protocol_bin test_control_upload_protocol_bin test_portal_policy_bin test_portal_fs_bin test_portal_names_bin test_portal_fat_bin test_portal_mdelete_bin test_portal_upload_bin test_portal_handoff_bin test_portal_launch_adapter_bin test_portal_input_fence_bin test_wifi_state_listener_registry_bin test_wifi_stop_lifecycle_bin test_deinit_coordinator_bin test_ui_failure_ack_bin test_ui_failure_ack_click_bin test_wifi_stop_runner_bin test_wifi_start_runner_bin test_portal_click_gate_bin test_serial_keyboard_bin test_control_input_bin test_wifi_survey_export_lifecycle_bin test_portal_fat_mbedtls_bin test_wifi_event_dispatch_bin test_wifi_persistence_queue_bin test_wifi_persistence_coordination_bin test_local_shell_bin test_save_sidecar_recovery test_cat_multiline_bin test_help_unification_bin test_orientation_bin $(WIFI_AUDIT_BIN) test_wifi_audit_persistence_bin test_wifi_audit_save_bin test_wifi_survey_bin test_wifi_survey_export_controller test_serial_ndjson_dispatch_bin test_serial_screen_guard_bin test_screen_off_active_bin test_serial_screen_dump_bin test_serial_ui_dump_bin test_serial_cli_tolerance_bin test_serial_sysinfo_wifi_bin test_serial_term_dump_bin test_fs_write_dispatch_bin $(BLE_TYPES_BIN) $(BLE_STATE_BIN) $(BLE_EVENTS_BIN) $(BLE_STORE_BIN) $(BLE_COMMAND_BIN) test_shell_session_bin test_app_runtime_bin test_runtime_sdk_bin test_storage_facade_bin test_phase9_capabilities_bin test_cat_worker_bin test_ble_background_bin test_keyboard_dispatch_bin test_display_views_bin test_demo_app_bin test_window_manager_bin test_recovery_policy_bin test_recovery_runtime_bin test_time_sync_bin $(BATTERY_PROTECTION_BIN) test_shell_completion_bin
 SAVE_SIDECAR_BIN := test_save_sidecar_recovery_bin
 WIFI_SURVEY_EXPORT_BIN := test_wifi_survey_export_controller_bin
 NETDIAG_CONTROLLER_BIN := test_netdiag_controller_bin
@@ -406,7 +406,7 @@ SAVE_SIDECAR_OBJS := test_save_sidecar_recovery/test.o test_save_sidecar_recover
 WIFI_SURVEY_EXPORT_OBJS := test_wifi_survey_export_controller/test.o test_wifi_survey_export_controller/controller.o
 NETDIAG_CONTROLLER_OBJS := test_netdiag_controller/test.o test_netdiag_controller/controller.o
 NETDIAG_TCP_OBJS := test_netdiag_tcp_adapter/test.o test_netdiag_tcp_adapter/adapter.o
-EVENT_LOG_RUNTIME_OBJS := test_event_log_runtime/test.o test_event_log_runtime/shim.o test_event_log_runtime/event-log.o test_event_log_runtime/recent.o test_event_log_runtime/clock.o
+EVENT_LOG_RUNTIME_OBJS := test_event_log_runtime/test.o test_event_log_runtime/shim.o test_event_log_runtime/event-log.o test_event_log_runtime/recent.o test_event_log_runtime/clock.o test_event_log_runtime/coordinator.o
 SD_IO_COORDINATOR_OBJS := test_sd_io_coordinator/test.o test_sd_io_coordinator/coordinator.o
 BATTERY_CONTRACT_OBJS := test_battery_contract/test.o test_battery_contract/status.o
 BATTERY_SOC_OBJS := test_battery_soc/test.o test_battery_soc/soc.o test_battery_soc/status.o
@@ -428,7 +428,7 @@ SERIAL_SCREEN_GUARD_OBJS := test_serial_screen_guard/test.o test_serial_screen_g
 FS_WRITE_DISPATCH_OBJS := test_fs_write_dispatch/test.o test_fs_write_dispatch/bridge.o
 WIFI_EVENT_DISPATCH_OBJS := test_wifi_event_dispatch/test.o test_wifi_event_dispatch/event-dispatch.o
 WIFI_PERSISTENCE_QUEUE_OBJS := test_wifi_persistence_queue/test.o test_wifi_persistence_queue/persistence-queue.o test_wifi_persistence_queue/event-dispatch.o
-WIFI_PERSISTENCE_COORDINATION_OBJS := test_wifi_persistence_coordination/test.o test_wifi_persistence_coordination/persistence-coordination.o test_wifi_persistence_coordination/persistence-queue.o test_wifi_persistence_coordination/event-dispatch.o
+WIFI_PERSISTENCE_COORDINATION_OBJS := test_wifi_persistence_coordination/test.o test_wifi_persistence_coordination/sd_io_coordinator.o test_wifi_persistence_coordination/persistence-coordination.o test_wifi_persistence_coordination/persistence-queue.o test_wifi_persistence_coordination/event-dispatch.o
 CLOCK_FORMATTER_OBJS := test_clock_formatter/test.o test_clock_formatter/clock.o
 TERMINAL_FILTER_OBJS := test_terminal_filter/test.o test_terminal_filter/terminal-filter.o
 EDIT_LINE_OBJS := test_edit_line/test.o test_edit_line/edit-line.o
@@ -456,7 +456,7 @@ NETDIAG_HTTPS_ADAPTER_MIG_OBJS := test_netdiag_https_adapter/test.o test_netdiag
 NETDIAG_APP_MIG_OBJS := test_netdiag_app/test.o test_netdiag_app/netdiag_app.o test_netdiag_app/netdiag_controller.o test_netdiag_app/netdiag_dns_adapter.o test_netdiag_app/netdiag_tcp_adapter.o test_netdiag_app/netdiag_https_adapter.o test_netdiag_app/app_runtime.o test_netdiag_app/resource_catalog.o test_netdiag_app/sd_package.o test_netdiag_app/app_quota.o test_netdiag_app/sd_io_coordinator.o
 SHELL_SESSION_MIG_OBJS := test_shell_session/test.o test_shell_session/shell_session.o test_shell_session/shell_console.o test_shell_session/edit_line.o test_shell_session/history.o test_shell_session/shell_utils.o test_shell_session/local_shell.o test_shell_session/vfs_namespace.o test_shell_session/sd_io_coordinator.o test_shell_session/ssh_line_composer.o test_shell_session/screen_protection.o test_shell_session/app_runtime.o test_shell_session/resource_catalog.o test_shell_session/sd_package.o test_shell_session/app_quota.o test_shell_session/battery_protection.o test_shell_session/battery_soc.o test_shell_session/battery_status.o test_shell_session/wifi_menu.o test_shell_session/wifi_state_machine.o test_shell_session/wifi_survey.o test_shell_session/ble_types.o test_shell_session/ble_state_machine.o
 SHELL_HELP_MIG_OBJS := test_shell_help/test.o test_shell_help/shell_session.o test_shell_help/shell_console.o test_shell_help/edit_line.o test_shell_help/history.o test_shell_help/shell_utils.o test_shell_help/local_shell.o test_shell_help/vfs_namespace.o test_shell_help/sd_io_coordinator.o test_shell_help/ssh_line_composer.o test_shell_help/screen_protection.o test_shell_help/app_runtime.o test_shell_help/resource_catalog.o test_shell_help/sd_package.o test_shell_help/app_quota.o test_shell_help/battery_protection.o test_shell_help/battery_soc.o test_shell_help/battery_status.o test_shell_help/wifi_menu.o test_shell_help/wifi_state_machine.o test_shell_help/wifi_survey.o test_shell_help/ble_types.o test_shell_help/ble_state_machine.o test_shell_help/demo_app.o
-APP_RUNTIME_MIG_OBJS := test_app_runtime/test.o test_app_runtime/app_runtime.o test_app_runtime/resource_catalog.o test_app_runtime/sd_package.o test_app_runtime/app_quota.o
+APP_RUNTIME_MIG_OBJS := test_app_runtime/test.o test_app_runtime/app_runtime.o test_app_runtime/resource_catalog.o test_app_runtime/sd_package.o test_app_runtime/app_quota.o test_app_runtime/portal_app.o
 RUNTIME_SDK_MIG_OBJS := test_runtime_sdk/test.o test_runtime_sdk/app_runtime.o test_runtime_sdk/resource_catalog.o test_runtime_sdk/sd_package.o test_runtime_sdk/app_quota.o test_runtime_sdk/app_storage.o test_runtime_sdk/app_logger.o test_runtime_sdk/command_catalog.o test_runtime_sdk/local_shell.o test_runtime_sdk/vfs_namespace.o test_runtime_sdk/sd_io_coordinator.o
 STORAGE_FACADE_MIG_OBJS := test_storage_facade/test.o test_storage_facade/app_runtime.o test_storage_facade/resource_catalog.o test_storage_facade/sd_package.o test_storage_facade/app_quota.o test_storage_facade/app_storage.o test_storage_facade/local_shell.o test_storage_facade/vfs_namespace.o test_storage_facade/sd_io_coordinator.o
 PHASE9_CAPABILITIES_MIG_OBJS := test_phase9_capabilities/test.o test_phase9_capabilities/app_runtime.o test_phase9_capabilities/app_facades.o test_phase9_capabilities/window_manager.o test_phase9_capabilities/resource_catalog.o test_phase9_capabilities/sd_package.o test_phase9_capabilities/app_quota.o
@@ -481,8 +481,24 @@ DISPLAY_VIEWS_MIG_OBJS := test_display_views/test.o test_display_views/header_vi
 KNOWN_HOSTS_FILE_MIG_OBJS := test_known_hosts_file/test.o test_known_hosts_file/known_hosts_file.o test_known_hosts_file/sd_io_coordinator.o
 POWEROFF_MIG_OBJS := test_poweroff/test.o test_poweroff/poweroff.o
 MIGRATION_FINAL_OBJS := $(EDITOR_MODEL_MIG_OBJS) $(TIME_SYNC_MIG_OBJS) $(SHELL_UTILS_MIG_OBJS) $(SD_PACKAGE_MIG_OBJS) $(RESOURCE_CATALOG_MIG_OBJS) $(NETDIAG_DNS_ADAPTER_MIG_OBJS) $(NETDIAG_HTTPS_ADAPTER_MIG_OBJS) $(NETDIAG_APP_MIG_OBJS) $(SHELL_SESSION_MIG_OBJS) $(SHELL_HELP_MIG_OBJS) $(APP_RUNTIME_MIG_OBJS) $(RUNTIME_SDK_MIG_OBJS) $(STORAGE_FACADE_MIG_OBJS) $(PHASE9_CAPABILITIES_MIG_OBJS) $(DEMO_APP_MIG_OBJS) $(SHELL_APP_MIG_OBJS) $(WINDOW_MANAGER_MIG_OBJS) $(LOCAL_SHELL_MIG_OBJS) $(CAT_MULTILINE_MIG_OBJS) $(HELP_UNIFICATION_MIG_OBJS) $(BATTERY_PROTECTION_MIG_OBJS) $(CAT_WORKER_MIG_OBJS) $(BLE_BACKGROUND_MIG_OBJS) $(KEYBOARD_DISPATCH_MIG_OBJS) $(DISPLAY_VIEWS_MIG_OBJS) $(KNOWN_HOSTS_FILE_MIG_OBJS) $(POWEROFF_MIG_OBJS)
+PORTAL_POLICY_OBJS := test_portal_policy/test.o test_portal_policy/policy.o
+PORTAL_FS_OBJS := test_portal_fs/test.o test_portal_fs/portal_fs.o
+PORTAL_NAMES_OBJS := test_portal_names/test.o test_portal_names/portal_names.o
+PORTAL_FAT_OBJS := test_portal_fat/test.o test_portal_fat/portal_fat.o test_portal_fat/portal_fs.o test_portal_fat/portal_names.o test_portal_fat/portal_upload.o test_portal_fat/sd_io_coordinator.o
+PORTAL_MDELETE_OBJS := test_portal_mdelete/test.o test_portal_mdelete/mdelete.o test_portal_mdelete/portal_fs.o test_portal_mdelete/portal_names.o
+PORTAL_UPLOAD_OBJS := test_portal_upload/test.o test_portal_upload/upload.o test_portal_upload/portal_fs.o
+PORTAL_HANDOFF_OBJS := test_portal_handoff/test.o test_portal_handoff/handoff.o
+PORTAL_LAUNCH_ADAPTER_OBJS := test_portal_launch_adapter/test.o test_portal_launch_adapter/adapter.o \
+                          test_portal_launch_adapter/handoff.o
+PORTAL_INPUT_FENCE_OBJS := test_portal_input_fence/test.o test_portal_input_fence/fence.o
+WIFI_STATE_LISTENER_OBJS := test_wifi_state_listener_registry/test.o test_wifi_state_listener_registry/registry.o
+PORTAL_CLICK_GATE_OBJS := test_portal_click_gate/test.o test_portal_click_gate/gate.o
+SERIAL_KEYBOARD_OBJS := test_serial_keyboard/test.o test_serial_keyboard/keyboard.o
+CONTROL_INPUT_OBJS := test_control_input/test.o test_control_input/input.o test_control_input/keyboard.o
+WIFI_SURVEY_LIFECYCLE_OBJS := test_wifi_survey_export_lifecycle/test.o test_wifi_survey_export_lifecycle/lifecycle.o
+PORTAL_FAT_MBEDTLS_OBJS := test_portal_fat_mbedtls/test.o test_portal_fat_mbedtls/portal_fat.o test_portal_fat_mbedtls/portal_fs.o test_portal_fat_mbedtls/portal_names.o test_portal_fat_mbedtls/portal_upload.o test_portal_fat_mbedtls/sd_io_coordinator.o
 
-MAKE_DEPFILES := $(addsuffix .d,$(MIGRATION_FINAL_OBJS) $(SCREEN_PROTECTION_OBJS) $(SAVE_SIDECAR_OBJS) $(WIFI_SURVEY_EXPORT_OBJS) $(NETDIAG_CONTROLLER_OBJS) $(NETDIAG_TCP_OBJS) $(EVENT_LOG_RUNTIME_OBJS) $(SD_IO_COORDINATOR_OBJS) $(BATTERY_CONTRACT_OBJS) $(BATTERY_SOC_OBJS) $(BATTERY_VIEW_OBJS) $(BATTERY_JSON_OBJS) $(BLE_TYPES_OBJS) $(BLE_STATE_OBJS) $(BLE_EVENTS_OBJS) $(BLE_STORE_OBJS) $(BLE_COMMAND_OBJS) $(WIFI_AUDIT_OBJS) $(TERMINAL_SCROLLBACK_OBJS) $(WIFI_SURVEY_OBJS) $(RECOVERY_POLICY_OBJS) $(WIFI_AUDIT_PERSISTENCE_OBJS) $(WIFI_AUDIT_SAVE_OBJS) $(SERIAL_NDJSON_OBJS) $(SERIAL_SCREEN_DUMP_OBJS) $(SERIAL_CLI_TOLERANCE_OBJS) $(SERIAL_SYSINFO_WIFI_OBJS) $(SERIAL_TERM_DUMP_OBJS) $(SERIAL_SCREEN_GUARD_OBJS) $(FS_WRITE_DISPATCH_OBJS) $(WIFI_EVENT_DISPATCH_OBJS) $(WIFI_PERSISTENCE_QUEUE_OBJS) $(WIFI_PERSISTENCE_COORDINATION_OBJS) $(CLOCK_FORMATTER_OBJS) $(TERMINAL_FILTER_OBJS) $(EDIT_LINE_OBJS) $(WIFI_INDICATOR_OBJS) $(WIFI_ICON_OBJS) $(WIFI_MENU_OBJS) $(HISTORY_OBJS) $(KEYBOARD_EVENT_OBJS) $(EVENT_LOG_RECENT_OBJS) $(WIFI_STATE_MACHINE_OBJS) $(NET_COORDINATOR_OBJS) $(SSH_LINE_COMPOSER_OBJS) $(KEYMAP_OBJS) $(SCREENSHOT_BMP_OBJS) $(ORIENTATION_OBJS) $(MUSIC_APP_OBJ) $(MUSIC_DURATION_OBJS) $(SHELL_COMPLETION_OBJS))
+MAKE_DEPFILES := $(addsuffix .d,$(MIGRATION_FINAL_OBJS) $(SCREEN_PROTECTION_OBJS) $(SAVE_SIDECAR_OBJS) $(WIFI_SURVEY_EXPORT_OBJS) $(NETDIAG_CONTROLLER_OBJS) $(NETDIAG_TCP_OBJS) $(EVENT_LOG_RUNTIME_OBJS) $(SD_IO_COORDINATOR_OBJS) $(BATTERY_CONTRACT_OBJS) $(BATTERY_SOC_OBJS) $(BATTERY_VIEW_OBJS) $(BATTERY_JSON_OBJS) $(BLE_TYPES_OBJS) $(BLE_STATE_OBJS) $(BLE_EVENTS_OBJS) $(BLE_STORE_OBJS) $(BLE_COMMAND_OBJS) $(WIFI_AUDIT_OBJS) $(TERMINAL_SCROLLBACK_OBJS) $(WIFI_SURVEY_OBJS) $(RECOVERY_POLICY_OBJS) $(WIFI_AUDIT_PERSISTENCE_OBJS) $(WIFI_AUDIT_SAVE_OBJS) $(SERIAL_NDJSON_OBJS) $(SERIAL_SCREEN_DUMP_OBJS) $(SERIAL_CLI_TOLERANCE_OBJS) $(SERIAL_SYSINFO_WIFI_OBJS) $(SERIAL_TERM_DUMP_OBJS) $(SERIAL_SCREEN_GUARD_OBJS) $(FS_WRITE_DISPATCH_OBJS) $(WIFI_EVENT_DISPATCH_OBJS) $(WIFI_PERSISTENCE_QUEUE_OBJS) $(WIFI_PERSISTENCE_COORDINATION_OBJS) $(CLOCK_FORMATTER_OBJS) $(TERMINAL_FILTER_OBJS) $(EDIT_LINE_OBJS) $(WIFI_INDICATOR_OBJS) $(WIFI_ICON_OBJS) $(WIFI_MENU_OBJS) $(HISTORY_OBJS) $(KEYBOARD_EVENT_OBJS) $(EVENT_LOG_RECENT_OBJS) $(WIFI_STATE_MACHINE_OBJS) $(NET_COORDINATOR_OBJS) $(SSH_LINE_COMPOSER_OBJS) $(KEYMAP_OBJS) $(SCREENSHOT_BMP_OBJS) $(ORIENTATION_OBJS) $(MUSIC_APP_OBJ) $(MUSIC_DURATION_OBJS) $(SHELL_COMPLETION_OBJS) $(PORTAL_POLICY_OBJS) $(PORTAL_FS_OBJS) $(PORTAL_NAMES_OBJS) $(PORTAL_FAT_OBJS) $(PORTAL_MDELETE_OBJS) $(PORTAL_UPLOAD_OBJS) $(PORTAL_HANDOFF_OBJS) $(PORTAL_LAUNCH_ADAPTER_OBJS) $(PORTAL_INPUT_FENCE_OBJS) $(PORTAL_CLICK_GATE_OBJS) $(SERIAL_KEYBOARD_OBJS) $(CONTROL_INPUT_OBJS) $(WIFI_SURVEY_LIFECYCLE_OBJS) $(PORTAL_FAT_MBEDTLS_OBJS))
 LEGACY_TEST_ARTIFACTS := test_editor_model test_shell_utils test_shell_session test_app_runtime test_runtime_sdk test_demo_app test_local_shell test_cat_multiline test_help_unification test_known_hosts_file test_poweroff  test_save_sidecar_recovery test_wifi_survey_export_controller test_netdiag_controller test_netdiag_tcp_adapter test_netdiag_dns_adapter test_netdiag_https_adapter test_netdiag_app test_event_log_runtime test_sd_io_coordinator test_battery_contract test_battery_soc test_battery_view test_ble_types test_ble_state_machine test_ble_event_dispatch test_ble_store test_ble_command_parse test_shell_help test_shell_app test_screen_protection test_terminal_scrollback test_wifi_audit test_wifi_audit_persistence test_wifi_audit_save test_wifi_survey test_serial_ndjson_dispatch test_serial_screen_dump test_serial_cli_tolerance test_serial_sysinfo_wifi test_serial_term_dump test_fs_write_dispatch test_recovery_policy test_storage_facade test_phase9_capabilities test_cat_worker test_ble_background test_keyboard_dispatch test_display_views test_window_manager test_time_sync test_clock_formatter test_terminal_filter test_edit_line test_wifi_event_dispatch test_wifi_persistence_queue test_wifi_persistence_coordination test_wifi_indicator_state test_wifi_icon_layout test_wifi_menu test_history test_keyboard_event test_event_log_recent test_wifi_state_machine test_net_coordinator test_ssh_line_composer test_keymap test_screenshot_bmp test_orientation
 
 test_save_sidecar_recovery/%.o: test_save_sidecar_recovery.cpp Makefile
@@ -582,8 +598,12 @@ test_wifi_persistence_coordination/event-dispatch.o: $(WIFI_EVENT_DISPATCH_SRC) 
 	@mkdir -p $(@D)
 	$(CXX) $(CXXFLAGS) -I../../../components/cyberdeck/include -Icontracts -MMD -MP -MF $@.d -c $< -o $@
 
+test_wifi_persistence_coordination/sd_io_coordinator.o: $(SD_IO_COORDINATOR_SRC) $(SD_IO_COORDINATOR_HDR) Makefile
+	@mkdir -p $(@D)
+	$(CXX) $(CXXFLAGS) -pthread -I../../../components/cyberdeck/include -Icontracts -MMD -MP -MF $@.d -c $< -o $@
+
 test_wifi_persistence_coordination_bin: $(WIFI_PERSISTENCE_COORDINATION_OBJS) Makefile
-	$(CXX) $(CXXFLAGS) -I../../../components/cyberdeck/include -Icontracts $(WIFI_PERSISTENCE_COORDINATION_OBJS) -o $@
+	$(CXX) $(CXXFLAGS) -pthread -I../../../components/cyberdeck/include -Icontracts $(WIFI_PERSISTENCE_COORDINATION_OBJS) -o $@
 
 .PHONY: test_wifi_persistence_coordination
 test_wifi_persistence_coordination: test_wifi_persistence_coordination_bin
@@ -729,7 +749,7 @@ test_time_sync: test_time_sync_bin
 test_phase9_capabilities_contract: test_phase9_capabilities_contract.py $(PHASE9_CAPABILITIES_TEST) Makefile
 	$(PYTHON) test_phase9_capabilities_contract.py
 
-.PHONY: all test verify clean test_shell_help test_shell_help_contract test_screenshot_lifecycle_contract test_control_protocol test_control_upload_protocol test_control_http_contract test_control_upload_contract test_control_cli test_event_log_contract test_event_log_config_contract test_boot_sequence imu_sensor_contract test_keyboard_input_contract test_ui_resource_contract test_terminal_output_contract test_ssh_output_gap test_local_prompt_contract test_prompt_behavior test_wifi_dispatch_contract test_wifi_enter_routing_contract test_wifi_audit_contract test_wifi_audit_persistence test_wifi_audit_persistence_contract test_wifi_audit_save test_wifi_audit_save_contract test_wifi_evt_worker_lifecycle_contract test_cat_contract test_cat_multiline_contract test_cat_lifecycle_sanitization_contract test_cat_start_teardown_start_contract test_cat_stack_footprint_contract test_cat_worker_path_safety_contract local_shell_security_contract local_shell_tokenizer_contract help_unification_contract test_serial_lifecycle_contract test_serial_ndjson_dispatch test_serial_screen_dump test_serial_cli_tolerance test_serial_sysinfo_wifi test_serial_term_dump test_term_dump_contract test_term_dump_cli test_fs_write_dispatch test_fs_write_cli test_fs_write_contract test_battery_contract test_battery_reader_contract test_battery_ui_contract test_battery_protection test_battery_protection_contract test_battery_view test_battery_view_contract test_battery_soc test_battery_soc_contract test_screen_protection test_screen_protection_contract test_ble_types test_ble_state_machine test_ble_event_dispatch test_ble_store test_ble_command_parse test_ble_integration_contract test_ble_ui_timeout_contract test_ble_adv_types_contract test_ble_scan_contract test_ble_pre_sync_contract test_ble_review_regressions test_ble_runtime_regressions test_ble_ui_render_contract test_ble_header_contract test_ble_auth_contract test_ble_hid_contract test_ble_connection_lifecycle_contract test_ble_background_contract test_ble_bond_name_contract test_ble_bond_reconnect test_cat_worker test_ble_background test_keyboard_dispatch test_display_views test_coverage_scope_guard test_shell_app test_shell_app_contract test_window_manager test_window_manager_contract test_shell_completion test_shell_completion_worker_contract test_shell_session_contract
+.PHONY: all test verify clean test_shell_help test_shell_help_contract test_screenshot_lifecycle_contract test_control_protocol test_control_upload_protocol test_control_http_contract test_control_upload_contract test_control_cli test_event_log_contract test_event_log_config_contract test_boot_sequence imu_sensor_contract test_keyboard_input_contract test_ui_resource_contract test_ui_resource_presence_contract test_ui_failure_binding_contract test_wifi_survey_quiesce_contract test_wifi_state_callback_remove_contract test_time_sync_stop_ack_contract test_portal_input_fence_contract test_portal_lifecycle_contract test_portal_http_contract test_terminal_output_contract test_ssh_output_gap test_local_prompt_contract test_prompt_behavior test_wifi_dispatch_contract test_wifi_enter_routing_contract test_wifi_audit_contract test_wifi_audit_persistence test_wifi_audit_persistence_contract test_wifi_audit_save test_wifi_audit_save_contract test_wifi_evt_worker_lifecycle_contract test_cat_contract test_cat_multiline_contract test_cat_lifecycle_sanitization_contract test_cat_start_teardown_start_contract test_cat_stack_footprint_contract test_cat_worker_path_safety_contract local_shell_security_contract local_shell_tokenizer_contract help_unification_contract test_serial_lifecycle_contract test_serial_ndjson_dispatch test_serial_screen_dump test_serial_cli_tolerance test_serial_sysinfo_wifi test_serial_term_dump test_term_dump_contract test_term_dump_cli test_fs_write_dispatch test_fs_write_cli test_fs_write_contract test_battery_contract test_battery_reader_contract test_battery_ui_contract test_battery_protection test_battery_protection_contract test_battery_view test_battery_view_contract test_battery_soc test_battery_soc_contract test_screen_protection test_screen_protection_contract test_ble_types test_ble_state_machine test_ble_event_dispatch test_ble_store test_ble_command_parse test_ble_integration_contract test_ble_ui_timeout_contract test_ble_adv_types_contract test_ble_scan_contract test_ble_pre_sync_contract test_ble_review_regressions test_ble_runtime_regressions test_ble_ui_render_contract test_ble_header_contract test_ble_auth_contract test_ble_hid_contract test_ble_connection_lifecycle_contract test_ble_background_contract test_ble_bond_name_contract test_ble_bond_reconnect test_cat_worker test_ble_background test_keyboard_dispatch test_display_views test_coverage_scope_guard test_shell_app test_shell_app_contract test_window_manager test_window_manager_contract test_shell_completion test_shell_completion_worker_contract test_shell_session_contract
 
 .PHONY: test_wifi_survey test_wifi_survey_integration_contract test_wifi_survey_export_controller test_wifi_survey_export_result_contract
 .PHONY: test_recovery_policy test_phase10_contract test_event_projection_contract test_save_sidecar_recovery
@@ -1045,11 +1065,15 @@ test_event_log_runtime/clock.o: ../../../components/cyberdeck/src/platform/displ
 	@mkdir -p $(@D)
 	$(CXX) -std=c++17 -Wall -Wextra -Werror -Wno-format -O0 --coverage -fsanitize=address,undefined -pthread -DCYBERDECK_EVENT_LOG_TEST -I$(EVENT_LOG_SHIM) -Ishim -I../../../components/cyberdeck/include -MMD -MP -MF $@.d -c $< -o $@
 
+test_event_log_runtime/coordinator.o: $(SD_IO_COORDINATOR_SRC) $(SD_IO_COORDINATOR_HDR) Makefile
+	@mkdir -p $(@D)
+	$(CXX) -std=c++17 -Wall -Wextra -Werror -Wno-format -O0 --coverage -fsanitize=address,undefined -pthread -DCYBERDECK_EVENT_LOG_TEST -I$(EVENT_LOG_SHIM) -Ishim -I../../../components/cyberdeck/include -MMD -MP -MF $@.d -c $< -o $@
+
 $(EVENT_LOG_RUNTIME_BIN): $(EVENT_LOG_RUNTIME_OBJS) Makefile
 	$(CXX) -std=c++17 -Wall -Wextra -Werror -Wno-format -O0 --coverage -fsanitize=address,undefined -pthread $(EVENT_LOG_RUNTIME_OBJS) -Wl,--wrap=fsync -Wl,--wrap=fwrite -Wl,--wrap=fread -Wl,--wrap=fclose -o $@
 
 test_event_log_runtime: $(EVENT_LOG_RUNTIME_BIN)
-	@set -e; for scenario in $(if $(SCENARIOS),$(SCENARIOS),default preinit init-text-failure partial-init quiesce-race quiesce-fence durable-timeout-quiesce worker-completion projection-fwrite projection-fsync projection-fclose sticky-close sticky-write sticky-fsync worker-timeout-retry); do runtime_root=$$(mktemp -d); EVENT_LOG_TEST_ROOT="$$runtime_root" ./$(EVENT_LOG_RUNTIME_BIN) "$$scenario"; result=$$?; rm -rf "$$runtime_root"; test $$result -eq 0; done
+	@set -e; for scenario in $(if $(SCENARIOS),$(SCENARIOS),default preinit portal-pause-resume init-text-failure partial-init quiesce-race quiesce-fence durable-timeout-quiesce worker-completion projection-fwrite projection-fsync projection-fclose sticky-close sticky-write sticky-fsync worker-timeout-retry mount-when-open fenced-mount fenced-mounted text-read-open text-read-fenced text-read-inflight-quiesce text-read-fence-drain); do runtime_root=$$(mktemp -d); EVENT_LOG_TEST_ROOT="$$runtime_root" ./$(EVENT_LOG_RUNTIME_BIN) "$$scenario"; result=$$?; rm -rf "$$runtime_root"; test $$result -eq 0; done
 
 test_event_projection_contract: test_event_projection_contract.py event_projection_traceability.md ../../../components/cyberdeck/src/platform/logging/event_log.cpp ../../../components/cyberdeck/include/platform/logging/event_log.h ../../../components/cyberdeck/src/apps/serial/cyberdeck_serial_bridge.cpp ../../../components/cyberdeck/src/apps/screenshot/screenshot_server.cpp Makefile
 	$(PYTHON) test_event_projection_contract.py
@@ -1586,6 +1610,10 @@ test_app_runtime/app_quota.o: ../../../components/cyberdeck/src/apps/runtime/cyb
 	@mkdir -p $(@D)
 	$(CXX) $(CXXFLAGS) -pthread -I../../../components/cyberdeck/include -MMD -MP -MF $@.d -c $< -o $@
 
+test_app_runtime/portal_app.o: ../../../components/cyberdeck/src/apps/portal/cyberdeck_portal_app.cpp Makefile
+	@mkdir -p $(@D)
+	$(CXX) $(CXXFLAGS) -pthread -I../../../components/cyberdeck/include -MMD -MP -MF $@.d -c $< -o $@
+
 test_app_runtime_bin: $(APP_RUNTIME_MIG_OBJS) Makefile
 	$(CXX) $(CXXFLAGS) -pthread -I../../../components/cyberdeck/include $(APP_RUNTIME_MIG_OBJS) -o $@
 
@@ -1595,10 +1623,12 @@ test_app_runtime: test_app_runtime_bin
 
 
 test_app_runtime_tsan: test_app_runtime.cpp $(APP_RUNTIME_SRC) $(APP_RUNTIME_HDR) \
-		$(RESOURCE_CATALOG_SRC) $(SD_PACKAGE_SRC) $(APP_QUOTA_SRC)
+		$(RESOURCE_CATALOG_SRC) $(SD_PACKAGE_SRC) $(APP_QUOTA_SRC) \
+		../../../components/cyberdeck/src/apps/portal/cyberdeck_portal_app.cpp
 	$(CXX) -std=c++17 -Wall -Wextra -Werror -O1 -g -fsanitize=thread -fno-omit-frame-pointer -pthread \
 		-I../../../components/cyberdeck/include test_app_runtime.cpp $(APP_RUNTIME_SRC) \
-		$(RESOURCE_CATALOG_SRC) $(SD_PACKAGE_SRC) $(APP_QUOTA_SRC) -o test_app_runtime_tsan
+		$(RESOURCE_CATALOG_SRC) $(SD_PACKAGE_SRC) $(APP_QUOTA_SRC) \
+		../../../components/cyberdeck/src/apps/portal/cyberdeck_portal_app.cpp -o test_app_runtime_tsan
 	./test_app_runtime_tsan
 
 test_runtime_sdk/test.o: test_runtime_sdk.cpp Makefile
@@ -2038,6 +2068,536 @@ test_control_protocol_bin: $(CONTROL_PROTOCOL_OBJS) Makefile
 .PHONY: test_control_protocol
 test_control_protocol: test_control_protocol_bin
 	@./test_control_protocol_bin
+
+PORTAL_POLICY_SRC := ../../../components/cyberdeck/src/apps/portal/cyberdeck_portal_policy.cpp
+PORTAL_POLICY_HDR := ../../../components/cyberdeck/include/apps/portal/cyberdeck_portal_policy.h
+test_portal_policy/test.o: test_portal_policy.cpp $(PORTAL_POLICY_HDR) Makefile
+	@mkdir -p $(@D)
+	$(CXX) $(CXXFLAGS) $(INCLUDES) -MMD -MP -MF $@.d -c $< -o $@
+
+test_portal_policy/policy.o: $(PORTAL_POLICY_SRC) $(PORTAL_POLICY_HDR) Makefile
+	@mkdir -p $(@D)
+	$(CXX) $(CXXFLAGS) $(INCLUDES) -MMD -MP -MF $@.d -c $< -o $@
+
+test_portal_policy_bin: $(PORTAL_POLICY_OBJS) Makefile
+	$(CXX) $(CXXFLAGS) $(INCLUDES) $(PORTAL_POLICY_OBJS) -o $@
+
+.PHONY: test_portal_policy
+test_portal_policy: test_portal_policy_bin
+	@./test_portal_policy_bin
+
+PORTAL_FS_SRC := ../../../components/cyberdeck/src/apps/portal/cyberdeck_portal_fs.cpp
+PORTAL_FS_HDR := ../../../components/cyberdeck/include/apps/portal/cyberdeck_portal_fs.h
+
+test_portal_fs/test.o: test_portal_fs.cpp $(PORTAL_FS_HDR) Makefile
+	@mkdir -p $(@D)
+	$(CXX) $(CXXFLAGS) $(INCLUDES) -MMD -MP -MF $@.d -c $< -o $@
+
+test_portal_fs/portal_fs.o: $(PORTAL_FS_SRC) $(PORTAL_FS_HDR) Makefile
+	@mkdir -p $(@D)
+	$(CXX) $(CXXFLAGS) $(INCLUDES) -MMD -MP -MF $@.d -c $< -o $@
+
+test_portal_fs_bin: $(PORTAL_FS_OBJS) Makefile
+	$(CXX) $(CXXFLAGS) $(INCLUDES) $(PORTAL_FS_OBJS) -o $@
+
+.PHONY: test_portal_fs
+test_portal_fs: test_portal_fs_bin
+	@./test_portal_fs_bin
+
+PORTAL_NAMES_SRC := ../../../components/cyberdeck/src/apps/portal/cyberdeck_portal_names.cpp
+PORTAL_NAMES_HDR := ../../../components/cyberdeck/include/apps/portal/cyberdeck_portal_names.h
+
+test_portal_names/test.o: test_portal_names.cpp $(PORTAL_NAMES_HDR) Makefile
+	@mkdir -p $(@D)
+	$(CXX) $(CXXFLAGS) $(INCLUDES) -MMD -MP -MF $@.d -c $< -o $@
+
+test_portal_names/portal_names.o: $(PORTAL_NAMES_SRC) $(PORTAL_NAMES_HDR) Makefile
+	@mkdir -p $(@D)
+	$(CXX) $(CXXFLAGS) $(INCLUDES) -MMD -MP -MF $@.d -c $< -o $@
+
+test_portal_names_bin: $(PORTAL_NAMES_OBJS) Makefile
+	$(CXX) $(CXXFLAGS) $(INCLUDES) $(PORTAL_NAMES_OBJS) -o $@
+
+.PHONY: test_portal_names
+test_portal_names: test_portal_names_bin
+	@./test_portal_names_bin
+
+PORTAL_FAT_SRC := ../../../components/cyberdeck/src/apps/portal/cyberdeck_portal_fat.cpp
+PORTAL_FS_SRC := ../../../components/cyberdeck/src/apps/portal/cyberdeck_portal_fs.cpp
+SD_IO_COORDINATOR_SRC := ../../../components/cyberdeck/src/platform/storage/cyberdeck_sd_io_coordinator.cpp
+PORTAL_FAT_INCLUDES := -Iportal_fat_shim $(INCLUDES)
+
+test_portal_fat/test.o: test_portal_fat.cpp ../../../components/cyberdeck/include/apps/portal/cyberdeck_portal_fat.h Makefile
+	@mkdir -p $(@D)
+	$(CXX) $(CXXFLAGS) $(PORTAL_FAT_INCLUDES) -MMD -MP -MF $@.d -c $< -o $@
+
+test_portal_fat/portal_fat.o: $(PORTAL_FAT_SRC) ../../../components/cyberdeck/include/apps/portal/cyberdeck_portal_fat.h ../../../components/cyberdeck/include/apps/portal/cyberdeck_portal_names.h Makefile
+	@mkdir -p $(@D)
+	$(CXX) $(CXXFLAGS) $(PORTAL_FAT_INCLUDES) -MMD -MP -MF $@.d -c $< -o $@
+
+test_portal_fat/portal_fs.o: $(PORTAL_FS_SRC) ../../../components/cyberdeck/include/apps/portal/cyberdeck_portal_fs.h Makefile
+	@mkdir -p $(@D)
+	$(CXX) $(CXXFLAGS) $(PORTAL_FAT_INCLUDES) -MMD -MP -MF $@.d -c $< -o $@
+
+test_portal_fat/portal_names.o: $(PORTAL_NAMES_SRC) $(PORTAL_NAMES_HDR) Makefile
+	@mkdir -p $(@D)
+	$(CXX) $(CXXFLAGS) $(PORTAL_FAT_INCLUDES) -MMD -MP -MF $@.d -c $< -o $@
+
+test_portal_fat/portal_upload.o: ../../../components/cyberdeck/src/apps/portal/cyberdeck_portal_upload.cpp ../../../components/cyberdeck/include/apps/portal/cyberdeck_portal_upload.h ../../../components/cyberdeck/include/apps/portal/cyberdeck_portal_fs.h Makefile
+	@mkdir -p $(@D)
+	$(CXX) $(CXXFLAGS) $(PORTAL_FAT_INCLUDES) -MMD -MP -MF $@.d -c $< -o $@
+
+test_portal_fat/sd_io_coordinator.o: $(SD_IO_COORDINATOR_SRC) ../../../components/cyberdeck/include/platform/storage/cyberdeck_sd_io_coordinator.h Makefile
+	@mkdir -p $(@D)
+	$(CXX) $(CXXFLAGS) $(PORTAL_FAT_INCLUDES) -MMD -MP -MF $@.d -c $< -o $@
+
+test_portal_fat_bin: $(PORTAL_FAT_OBJS) Makefile
+	$(CXX) $(CXXFLAGS) $(PORTAL_FAT_INCLUDES) $(PORTAL_FAT_OBJS) -Wl,--wrap=opendir -Wl,--wrap=open -Wl,--wrap=stat -Wl,--wrap=fstat -Wl,--wrap=write -Wl,--wrap=rename -Wl,--wrap=unlink -Wl,--wrap=mkdir -o $@
+
+# Multi-delete puro: seleção entre páginas no mesmo diretório, geração por
+# namespace, confirmação única, single-flight de writer e revalidação por item.
+PORTAL_MDELETE_SRC := ../../../components/cyberdeck/src/apps/portal/cyberdeck_portal_mdelete.cpp
+PORTAL_MDELETE_HDR := ../../../components/cyberdeck/include/apps/portal/cyberdeck_portal_mdelete.h
+PORTAL_MDELETE_BIN := test_portal_mdelete_bin
+PORTAL_MDELETE_INCLUDES := $(INCLUDES)
+
+test_portal_mdelete/test.o: test_portal_mdelete.cpp $(PORTAL_MDELETE_HDR) Makefile
+	@mkdir -p $(@D)
+	$(CXX) $(CXXFLAGS) $(PORTAL_MDELETE_INCLUDES) -MMD -MP -MF $@.d -c $< -o $@
+
+test_portal_mdelete/mdelete.o: $(PORTAL_MDELETE_SRC) $(PORTAL_MDELETE_HDR) $(PORTAL_NAMES_HDR) Makefile
+	@mkdir -p $(@D)
+	$(CXX) $(CXXFLAGS) $(PORTAL_MDELETE_INCLUDES) -MMD -MP -MF $@.d -c $< -o $@
+
+test_portal_mdelete/portal_fs.o: $(PORTAL_FS_SRC) ../../../components/cyberdeck/include/apps/portal/cyberdeck_portal_fs.h Makefile
+	@mkdir -p $(@D)
+	$(CXX) $(CXXFLAGS) $(PORTAL_MDELETE_INCLUDES) -MMD -MP -MF $@.d -c $< -o $@
+
+test_portal_mdelete/portal_names.o: $(PORTAL_NAMES_SRC) $(PORTAL_NAMES_HDR) Makefile
+	@mkdir -p $(@D)
+	$(CXX) $(CXXFLAGS) $(PORTAL_MDELETE_INCLUDES) -MMD -MP -MF $@.d -c $< -o $@
+
+$(PORTAL_MDELETE_BIN): $(PORTAL_MDELETE_OBJS) Makefile
+	$(CXX) $(CXXFLAGS) $(PORTAL_MDELETE_INCLUDES) $(PORTAL_MDELETE_OBJS) -pthread -o $@
+
+.PHONY: test_portal_mdelete
+test_portal_mdelete: $(PORTAL_MDELETE_BIN)
+	@./$(PORTAL_MDELETE_BIN)
+
+# Upload puro do portal: transacao desde offset 0, staging exclusivo no pai,
+# domain FSIZE_t completo, publish sem clobber e cleanup somente do temporario.
+PORTAL_UPLOAD_SRC := ../../../components/cyberdeck/src/apps/portal/cyberdeck_portal_upload.cpp
+PORTAL_UPLOAD_HDR := ../../../components/cyberdeck/include/apps/portal/cyberdeck_portal_upload.h
+PORTAL_UPLOAD_BIN := test_portal_upload_bin
+PORTAL_UPLOAD_INCLUDES := $(INCLUDES)
+
+test_portal_upload/test.o: test_portal_upload.cpp $(PORTAL_UPLOAD_HDR) hash_shim/sha256_host.h Makefile
+	@mkdir -p $(@D)
+	$(CXX) $(CXXFLAGS) $(PORTAL_UPLOAD_INCLUDES) -MMD -MP -MF $@.d -c $< -o $@
+
+test_portal_upload/upload.o: $(PORTAL_UPLOAD_SRC) $(PORTAL_UPLOAD_HDR) ../../../components/cyberdeck/include/apps/portal/cyberdeck_portal_fs.h Makefile
+	@mkdir -p $(@D)
+	$(CXX) $(CXXFLAGS) $(PORTAL_UPLOAD_INCLUDES) -MMD -MP -MF $@.d -c $< -o $@
+
+test_portal_upload/portal_fs.o: $(PORTAL_FS_SRC) ../../../components/cyberdeck/include/apps/portal/cyberdeck_portal_fs.h Makefile
+	@mkdir -p $(@D)
+	$(CXX) $(CXXFLAGS) $(PORTAL_UPLOAD_INCLUDES) -MMD -MP -MF $@.d -c $< -o $@
+
+$(PORTAL_UPLOAD_BIN): $(PORTAL_UPLOAD_OBJS) Makefile
+	$(CXX) $(CXXFLAGS) $(PORTAL_UPLOAD_INCLUDES) $(PORTAL_UPLOAD_OBJS) -o $@
+
+.PHONY: test_portal_upload
+test_portal_upload: $(PORTAL_UPLOAD_BIN)
+	@./$(PORTAL_UPLOAD_BIN)
+
+# Lifecycle do digest ESP (mbedtls) do adapter FAT: compila o TU real com
+# -DESP_PLATFORM contra o shim minimo mbedtls_shim (test-only) e prova o
+# balanco mbedtls_md_init/mbedtls_md_free em sucesso e falhas injetadas.
+PORTAL_FAT_MBEDTLS_DEFINES := -DESP_PLATFORM -DCYBERDECK_PORTAL_FAT_ABI_HOST_PROBE -DCYBERDECK_HOST_TEST_ABI
+PORTAL_FAT_MBEDTLS_INCLUDES := -Imbedtls_shim -Iportal_fat_shim $(INCLUDES)
+PORTAL_FAT_MBEDTLS_BIN := test_portal_fat_mbedtls_bin
+
+test_portal_fat_mbedtls/test.o: test_portal_fat_mbedtls.cpp ../../../components/cyberdeck/include/apps/portal/cyberdeck_portal_fat.h mbedtls_shim/mbedtls/md.h Makefile
+	@mkdir -p $(@D)
+	$(CXX) $(CXXFLAGS) $(PORTAL_FAT_MBEDTLS_DEFINES) $(PORTAL_FAT_MBEDTLS_INCLUDES) -MMD -MP -MF $@.d -c $< -o $@
+
+test_portal_fat_mbedtls/portal_fat.o: $(PORTAL_FAT_SRC) ../../../components/cyberdeck/include/apps/portal/cyberdeck_portal_fat.h mbedtls_shim/mbedtls/md.h Makefile
+	@mkdir -p $(@D)
+	$(CXX) $(CXXFLAGS) $(PORTAL_FAT_MBEDTLS_DEFINES) $(PORTAL_FAT_MBEDTLS_INCLUDES) -MMD -MP -MF $@.d -c $< -o $@
+
+test_portal_fat_mbedtls/portal_fs.o: $(PORTAL_FS_SRC) ../../../components/cyberdeck/include/apps/portal/cyberdeck_portal_fs.h Makefile
+	@mkdir -p $(@D)
+	$(CXX) $(CXXFLAGS) $(PORTAL_FAT_MBEDTLS_DEFINES) $(PORTAL_FAT_MBEDTLS_INCLUDES) -MMD -MP -MF $@.d -c $< -o $@
+
+test_portal_fat_mbedtls/portal_names.o: $(PORTAL_NAMES_SRC) $(PORTAL_NAMES_HDR) Makefile
+	@mkdir -p $(@D)
+	$(CXX) $(CXXFLAGS) $(PORTAL_FAT_MBEDTLS_DEFINES) $(PORTAL_FAT_MBEDTLS_INCLUDES) -MMD -MP -MF $@.d -c $< -o $@
+
+test_portal_fat_mbedtls/portal_upload.o: ../../../components/cyberdeck/src/apps/portal/cyberdeck_portal_upload.cpp ../../../components/cyberdeck/include/apps/portal/cyberdeck_portal_upload.h Makefile
+	@mkdir -p $(@D)
+	$(CXX) $(CXXFLAGS) $(PORTAL_FAT_MBEDTLS_DEFINES) $(PORTAL_FAT_MBEDTLS_INCLUDES) -MMD -MP -MF $@.d -c $< -o $@
+
+test_portal_fat_mbedtls/sd_io_coordinator.o: $(SD_IO_COORDINATOR_SRC) ../../../components/cyberdeck/include/platform/storage/cyberdeck_sd_io_coordinator.h Makefile
+	@mkdir -p $(@D)
+	$(CXX) $(CXXFLAGS) $(PORTAL_FAT_MBEDTLS_DEFINES) $(PORTAL_FAT_MBEDTLS_INCLUDES) -MMD -MP -MF $@.d -c $< -o $@
+
+$(PORTAL_FAT_MBEDTLS_BIN): $(PORTAL_FAT_MBEDTLS_OBJS) Makefile
+	$(CXX) $(CXXFLAGS) $(PORTAL_FAT_MBEDTLS_INCLUDES) $(PORTAL_FAT_MBEDTLS_OBJS) -pthread -o $@
+
+.PHONY: test_portal_fat_mbedtls
+test_portal_fat_mbedtls: $(PORTAL_FAT_MBEDTLS_BIN)
+	@./$(PORTAL_FAT_MBEDTLS_BIN)
+
+# Handoff puro do portal: maquina de ordem com portas injetadas, deadline
+# global e terminal READY_TO_GRANT/FAILED_CLOSED (sem grant/listener).
+PORTAL_HANDOFF_SRC := ../../../components/cyberdeck/src/apps/portal/cyberdeck_portal_handoff.cpp
+PORTAL_HANDOFF_HDR := ../../../components/cyberdeck/include/apps/portal/cyberdeck_portal_handoff.h
+PORTAL_HANDOFF_BIN := test_portal_handoff_bin
+PORTAL_HANDOFF_INCLUDES := $(INCLUDES)
+
+test_portal_handoff/test.o: test_portal_handoff.cpp $(PORTAL_HANDOFF_HDR) Makefile
+	@mkdir -p $(@D)
+	$(CXX) $(CXXFLAGS) $(PORTAL_HANDOFF_INCLUDES) -pthread -MMD -MP -MF $@.d -c $< -o $@
+
+test_portal_handoff/handoff.o: $(PORTAL_HANDOFF_SRC) $(PORTAL_HANDOFF_HDR) Makefile
+	@mkdir -p $(@D)
+	$(CXX) $(CXXFLAGS) $(PORTAL_HANDOFF_INCLUDES) -pthread -MMD -MP -MF $@.d -c $< -o $@
+
+$(PORTAL_HANDOFF_BIN): $(PORTAL_HANDOFF_OBJS) Makefile
+	$(CXX) $(CXXFLAGS) $(PORTAL_HANDOFF_INCLUDES) $(PORTAL_HANDOFF_OBJS) -pthread -o $@
+
+.PHONY: test_portal_handoff
+test_portal_handoff: $(PORTAL_HANDOFF_BIN)
+	@./$(PORTAL_HANDOFF_BIN)
+
+# Adapter ESP do launcher do handoff: logica de launch/join atras do seam
+# rtos_ops (done binario criado antes da task, xTaskCreate com stack/prioridade
+# explicitas, give antes do self-delete, join bounded por deadline absoluto).
+PORTAL_LAUNCH_ADAPTER_SRC := ../../../components/cyberdeck/src/apps/portal/cyberdeck_portal_launch_adapter.cpp
+PORTAL_LAUNCH_ADAPTER_HDR := ../../../components/cyberdeck/include/apps/portal/cyberdeck_portal_launch_adapter.h
+PORTAL_LAUNCH_RTOS_HDR := ../../../components/cyberdeck/include/apps/portal/cyberdeck_portal_launch_rtos.h
+PORTAL_LAUNCH_ADAPTER_BIN := test_portal_launch_adapter_bin
+PORTAL_LAUNCH_ADAPTER_INCLUDES := $(INCLUDES)
+
+test_portal_launch_adapter/test.o: test_portal_launch_adapter.cpp $(PORTAL_LAUNCH_ADAPTER_HDR) $(PORTAL_LAUNCH_RTOS_HDR) $(PORTAL_HANDOFF_HDR) Makefile
+	@mkdir -p $(@D)
+	$(CXX) $(CXXFLAGS) $(PORTAL_LAUNCH_ADAPTER_INCLUDES) -pthread -MMD -MP -MF $@.d -c $< -o $@
+
+test_portal_launch_adapter/adapter.o: $(PORTAL_LAUNCH_ADAPTER_SRC) $(PORTAL_LAUNCH_ADAPTER_HDR) $(PORTAL_LAUNCH_RTOS_HDR) Makefile
+	@mkdir -p $(@D)
+	$(CXX) $(CXXFLAGS) $(PORTAL_LAUNCH_ADAPTER_INCLUDES) -pthread -MMD -MP -MF $@.d -c $< -o $@
+
+test_portal_launch_adapter/handoff.o: $(PORTAL_HANDOFF_SRC) $(PORTAL_HANDOFF_HDR) Makefile
+	@mkdir -p $(@D)
+	$(CXX) $(CXXFLAGS) $(PORTAL_LAUNCH_ADAPTER_INCLUDES) -pthread -MMD -MP -MF $@.d -c $< -o $@
+
+$(PORTAL_LAUNCH_ADAPTER_BIN): $(PORTAL_LAUNCH_ADAPTER_OBJS) Makefile
+	$(CXX) $(CXXFLAGS) $(PORTAL_LAUNCH_ADAPTER_INCLUDES) $(PORTAL_LAUNCH_ADAPTER_OBJS) -pthread -o $@
+
+.PHONY: test_portal_launch_adapter
+test_portal_launch_adapter: $(PORTAL_LAUNCH_ADAPTER_BIN)
+	@./$(PORTAL_LAUNCH_ADAPTER_BIN)
+
+# Politica pura e sticky de admissao de entrada do portal (NEG-INPUT-FENCE-01..06):
+# inerte ate armar; depois remote negado e physical so com a confirmacao fisica.
+PORTAL_INPUT_FENCE_SRC := ../../../components/cyberdeck/src/apps/portal/cyberdeck_portal_input_fence.cpp
+PORTAL_INPUT_FENCE_HDR := ../../../components/cyberdeck/include/apps/portal/cyberdeck_portal_input_fence.h
+PORTAL_INPUT_FENCE_BIN := test_portal_input_fence_bin
+PORTAL_INPUT_FENCE_INCLUDES := $(INCLUDES)
+
+test_portal_input_fence/test.o: test_portal_input_fence.cpp $(PORTAL_INPUT_FENCE_HDR) Makefile
+	@mkdir -p $(@D)
+	$(CXX) $(CXXFLAGS) $(PORTAL_INPUT_FENCE_INCLUDES) -pthread -MMD -MP -MF $@.d -c $< -o $@
+
+test_portal_input_fence/fence.o: $(PORTAL_INPUT_FENCE_SRC) $(PORTAL_INPUT_FENCE_HDR) Makefile
+	@mkdir -p $(@D)
+	$(CXX) $(CXXFLAGS) $(PORTAL_INPUT_FENCE_INCLUDES) -pthread -MMD -MP -MF $@.d -c $< -o $@
+
+$(PORTAL_INPUT_FENCE_BIN): $(PORTAL_INPUT_FENCE_OBJS) Makefile
+	$(CXX) $(CXXFLAGS) $(PORTAL_INPUT_FENCE_INCLUDES) $(PORTAL_INPUT_FENCE_OBJS) -pthread -o $@
+
+.PHONY: test_portal_input_fence
+test_portal_input_fence: $(PORTAL_INPUT_FENCE_BIN)
+	@./$(PORTAL_INPUT_FENCE_BIN)
+
+WIFI_STATE_LISTENER_SRC := ../../../components/cyberdeck/src/apps/wifi/cyberdeck_wifi_state_listener_registry.cpp
+WIFI_STATE_LISTENER_HDR := ../../../components/cyberdeck/include/apps/wifi/cyberdeck_wifi_state_listener_registry.h
+WIFI_STATE_LISTENER_BIN := test_wifi_state_listener_registry_bin
+WIFI_STATE_LISTENER_INCLUDES := $(INCLUDES)
+
+test_wifi_state_listener_registry/test.o: test_wifi_state_listener_registry.cpp $(WIFI_STATE_LISTENER_HDR) Makefile
+	@mkdir -p $(@D)
+	$(CXX) $(CXXFLAGS) $(WIFI_STATE_LISTENER_INCLUDES) -pthread -MMD -MP -MF $@.d -c $< -o $@
+
+test_wifi_state_listener_registry/registry.o: $(WIFI_STATE_LISTENER_SRC) $(WIFI_STATE_LISTENER_HDR) Makefile
+	@mkdir -p $(@D)
+	$(CXX) $(CXXFLAGS) $(WIFI_STATE_LISTENER_INCLUDES) -pthread -MMD -MP -MF $@.d -c $< -o $@
+
+$(WIFI_STATE_LISTENER_BIN): $(WIFI_STATE_LISTENER_OBJS) Makefile
+	$(CXX) $(CXXFLAGS) $(WIFI_STATE_LISTENER_INCLUDES) $(WIFI_STATE_LISTENER_OBJS) -pthread -o $@
+
+.PHONY: test_wifi_state_listener_registry
+test_wifi_state_listener_registry: $(WIFI_STATE_LISTENER_BIN)
+	@./$(WIFI_STATE_LISTENER_BIN)
+
+A1_FAILURE_SRC := ../../../components/cyberdeck/src/apps/runtime/cyberdeck_ui_failure_ack.cpp
+A1_FAILURE_HDR := ../../../components/cyberdeck/include/apps/runtime/cyberdeck_ui_failure_ack.h
+A1_FAILURE_DEINIT_SRC := ../../../components/cyberdeck/src/apps/runtime/cyberdeck_deinit_coordinator.cpp
+A1_FAILURE_DEINIT_HDR := ../../../components/cyberdeck/include/apps/runtime/cyberdeck_deinit_coordinator.h
+A1_FAILURE_BIN := test_ui_failure_ack_bin
+A1_FAILURE_OBJS := test_ui_failure_ack/test.o test_ui_failure_ack/coordinator.o test_ui_failure_ack/deinit_coordinator.o
+
+test_ui_failure_ack/test.o: test_ui_failure_ack.cpp $(A1_FAILURE_HDR) $(A1_FAILURE_DEINIT_HDR) Makefile
+	@mkdir -p $(@D)
+	$(CXX) $(CXXFLAGS) $(INCLUDES) -pthread -MMD -MP -MF $@.d -c $< -o $@
+
+test_ui_failure_ack/coordinator.o: $(A1_FAILURE_SRC) $(A1_FAILURE_HDR) Makefile
+	@mkdir -p $(@D)
+	$(CXX) $(CXXFLAGS) $(INCLUDES) -pthread -MMD -MP -MF $@.d -c $< -o $@
+
+test_ui_failure_ack/deinit_coordinator.o: $(A1_FAILURE_DEINIT_SRC) $(A1_FAILURE_DEINIT_HDR) Makefile
+	@mkdir -p $(@D)
+	$(CXX) $(CXXFLAGS) $(INCLUDES) -pthread -MMD -MP -MF $@.d -c $< -o $@
+
+$(A1_FAILURE_BIN): $(A1_FAILURE_OBJS) Makefile
+	$(CXX) $(CXXFLAGS) $(INCLUDES) $(A1_FAILURE_OBJS) -pthread -o $@
+
+.PHONY: test_ui_failure_ack
+test_ui_failure_ack: $(A1_FAILURE_BIN)
+	@./$(A1_FAILURE_BIN)
+
+# A1 4o estagio (NEG-CLICK-A1-01..14): D = drain nao destrutivo com o MESMO
+# saldo, sempre executado depois de W -> K -> C.
+A1_CLICK_BIN := test_ui_failure_ack_click_bin
+A1_CLICK_OBJS := test_ui_failure_ack_click/test.o test_ui_failure_ack_click/coordinator.o
+
+test_ui_failure_ack_click/test.o: test_ui_failure_ack_click.cpp $(A1_FAILURE_HDR) Makefile
+	@mkdir -p $(@D)
+	$(CXX) $(CXXFLAGS) $(INCLUDES) -pthread -MMD -MP -MF $@.d -c $< -o $@
+
+test_ui_failure_ack_click/coordinator.o: $(A1_FAILURE_SRC) $(A1_FAILURE_HDR) Makefile
+	@mkdir -p $(@D)
+	$(CXX) $(CXXFLAGS) $(INCLUDES) -pthread -MMD -MP -MF $@.d -c $< -o $@
+
+$(A1_CLICK_BIN): $(A1_CLICK_OBJS) Makefile
+	$(CXX) $(CXXFLAGS) $(INCLUDES) $(A1_CLICK_OBJS) -pthread -o $@
+
+.PHONY: test_ui_failure_ack_click
+test_ui_failure_ack_click: $(A1_CLICK_BIN)
+	@./$(A1_CLICK_BIN)
+
+# W-runner slice 1 (NEG-WIFI-RUNNER-01..15,20,21,22): TU REAL do runner + seam
+# REAL; portas ESP falsas tipadas (nenhum fake do wifi_mgr.cpp).
+WIFI_STOP_RUNNER_BIN := test_wifi_stop_runner_bin
+WIFI_STOP_RUNNER_OBJS := test_wifi_stop_runner/test.o test_wifi_stop_runner/runner.o test_wifi_stop_runner/seam.o
+WIFI_STOP_RUNNER_SRC := ../../../components/cyberdeck/src/apps/wifi/cyberdeck_wifi_stop_runner.cpp
+WIFI_STOP_RUNNER_HDR := ../../../components/cyberdeck/include/apps/wifi/cyberdeck_wifi_stop_runner.h
+WIFI_STOP_SEAM_HDR := ../../../components/cyberdeck/include/apps/wifi/cyberdeck_wifi_stop_lifecycle.h
+WIFI_STOP_SEAM_SRC := ../../../components/cyberdeck/src/apps/wifi/cyberdeck_wifi_stop_lifecycle.cpp
+
+test_wifi_stop_runner/test.o: test_wifi_stop_runner.cpp $(WIFI_STOP_RUNNER_HDR) $(WIFI_STOP_SEAM_HDR) Makefile
+	@mkdir -p $(@D)
+	$(CXX) $(CXXFLAGS) $(INCLUDES) -pthread -MMD -MP -MF $@.d -c $< -o $@
+
+test_wifi_stop_runner/runner.o: $(WIFI_STOP_RUNNER_SRC) $(WIFI_STOP_RUNNER_HDR) $(WIFI_STOP_SEAM_HDR) Makefile
+	@mkdir -p $(@D)
+	$(CXX) $(CXXFLAGS) $(INCLUDES) -pthread -MMD -MP -MF $@.d -c $< -o $@
+
+test_wifi_stop_runner/seam.o: $(WIFI_STOP_SEAM_SRC) $(WIFI_STOP_SEAM_HDR) Makefile
+	@mkdir -p $(@D)
+	$(CXX) $(CXXFLAGS) $(INCLUDES) -pthread -MMD -MP -MF $@.d -c $< -o $@
+
+$(WIFI_STOP_RUNNER_BIN): $(WIFI_STOP_RUNNER_OBJS) Makefile
+	$(CXX) $(CXXFLAGS) $(INCLUDES) $(WIFI_STOP_RUNNER_OBJS) -pthread -o $@
+
+.PHONY: test_wifi_stop_runner
+test_wifi_stop_runner: $(WIFI_STOP_RUNNER_BIN)
+	@./$(WIFI_STOP_RUNNER_BIN)
+
+.PHONY: test_wifi_stop_runner_contract
+test_wifi_stop_runner_contract:
+	@python3 test_wifi_stop_runner_contract.py
+
+# W-runner slice 2 (NEG-WIFI-START-01..26): TU REAL do start runner + seam
+# REAL; portas ESP falsas tipadas (nenhum fake do wifi_mgr.cpp).
+WIFI_START_RUNNER_BIN := test_wifi_start_runner_bin
+WIFI_START_RUNNER_OBJS := test_wifi_start_runner/test.o test_wifi_start_runner/runner.o test_wifi_start_runner/seam.o
+WIFI_START_RUNNER_SRC := ../../../components/cyberdeck/src/apps/wifi/cyberdeck_wifi_start_runner.cpp
+WIFI_START_RUNNER_HDR := ../../../components/cyberdeck/include/apps/wifi/cyberdeck_wifi_start_runner.h
+WIFI_RUNNER_COMMON_HDR := ../../../components/cyberdeck/include/apps/wifi/cyberdeck_wifi_runner_common.h
+
+test_wifi_start_runner/test.o: test_wifi_start_runner.cpp $(WIFI_START_RUNNER_HDR) $(WIFI_RUNNER_COMMON_HDR) $(WIFI_STOP_SEAM_HDR) Makefile
+	@mkdir -p $(@D)
+	$(CXX) $(CXXFLAGS) $(INCLUDES) -pthread -MMD -MP -MF $@.d -c $< -o $@
+
+test_wifi_start_runner/runner.o: $(WIFI_START_RUNNER_SRC) $(WIFI_START_RUNNER_HDR) $(WIFI_RUNNER_COMMON_HDR) $(WIFI_STOP_SEAM_HDR) Makefile
+	@mkdir -p $(@D)
+	$(CXX) $(CXXFLAGS) $(INCLUDES) -pthread -MMD -MP -MF $@.d -c $< -o $@
+
+test_wifi_start_runner/seam.o: $(WIFI_STOP_SEAM_SRC) $(WIFI_STOP_SEAM_HDR) Makefile
+	@mkdir -p $(@D)
+	$(CXX) $(CXXFLAGS) $(INCLUDES) -pthread -MMD -MP -MF $@.d -c $< -o $@
+
+$(WIFI_START_RUNNER_BIN): $(WIFI_START_RUNNER_OBJS) Makefile
+	$(CXX) $(CXXFLAGS) $(INCLUDES) $(WIFI_START_RUNNER_OBJS) -pthread -o $@
+
+.PHONY: test_wifi_start_runner
+test_wifi_start_runner: $(WIFI_START_RUNNER_BIN)
+	@./$(WIFI_START_RUNNER_BIN)
+
+.PHONY: test_wifi_start_runner_contract
+test_wifi_start_runner_contract:
+	@python3 test_wifi_start_runner_contract.py
+
+-include $(addsuffix .d,$(WIFI_START_RUNNER_OBJS))
+
+DEINIT_COORD_SRC := ../../../components/cyberdeck/src/apps/runtime/cyberdeck_deinit_coordinator.cpp
+DEINIT_COORD_HDR := ../../../components/cyberdeck/include/apps/runtime/cyberdeck_deinit_coordinator.h
+DEINIT_COORD_BIN := test_deinit_coordinator_bin
+DEINIT_COORD_OBJS := test_deinit_coordinator/test.o test_deinit_coordinator/coordinator.o
+
+test_deinit_coordinator/test.o: test_deinit_coordinator.cpp $(DEINIT_COORD_HDR) Makefile
+	@mkdir -p $(@D)
+	$(CXX) $(CXXFLAGS) $(INCLUDES) -MMD -MP -MF $@.d -c $< -o $@
+
+test_deinit_coordinator/coordinator.o: $(DEINIT_COORD_SRC) $(DEINIT_COORD_HDR) Makefile
+	@mkdir -p $(@D)
+	$(CXX) $(CXXFLAGS) $(INCLUDES) -MMD -MP -MF $@.d -c $< -o $@
+
+$(DEINIT_COORD_BIN): $(DEINIT_COORD_OBJS) Makefile
+	$(CXX) $(CXXFLAGS) $(INCLUDES) $(DEINIT_COORD_OBJS) -o $@
+
+.PHONY: test_deinit_coordinator
+test_deinit_coordinator: $(DEINIT_COORD_BIN)
+	@./$(DEINIT_COORD_BIN)
+
+WIFI_STOP_LIFECYCLE_SRC := ../../../components/cyberdeck/src/apps/wifi/cyberdeck_wifi_stop_lifecycle.cpp
+WIFI_STOP_LIFECYCLE_HDR := ../../../components/cyberdeck/include/apps/wifi/cyberdeck_wifi_stop_lifecycle.h
+WIFI_STOP_LIFECYCLE_BIN := test_wifi_stop_lifecycle_bin
+WIFI_STOP_LIFECYCLE_OBJS := test_wifi_stop_lifecycle/test.o test_wifi_stop_lifecycle/seam.o
+
+test_wifi_stop_lifecycle/test.o: test_wifi_stop_lifecycle.cpp $(WIFI_STOP_LIFECYCLE_HDR) Makefile
+	@mkdir -p $(@D)
+	$(CXX) $(CXXFLAGS) $(INCLUDES) -MMD -MP -MF $@.d -c $< -o $@
+
+test_wifi_stop_lifecycle/seam.o: $(WIFI_STOP_LIFECYCLE_SRC) $(WIFI_STOP_LIFECYCLE_HDR) Makefile
+	@mkdir -p $(@D)
+	$(CXX) $(CXXFLAGS) $(INCLUDES) -MMD -MP -MF $@.d -c $< -o $@
+
+$(WIFI_STOP_LIFECYCLE_BIN): $(WIFI_STOP_LIFECYCLE_OBJS) Makefile
+	$(CXX) $(CXXFLAGS) $(INCLUDES) $(WIFI_STOP_LIFECYCLE_OBJS) -o $@
+
+.PHONY: test_wifi_stop_lifecycle
+test_wifi_stop_lifecycle: $(WIFI_STOP_LIFECYCLE_BIN)
+	@./$(WIFI_STOP_LIFECYCLE_BIN)
+
+PORTAL_CLICK_GATE_SRC := ../../../components/cyberdeck/src/apps/portal/cyberdeck_portal_click_gate.cpp
+PORTAL_CLICK_GATE_HDR := ../../../components/cyberdeck/include/apps/portal/cyberdeck_portal_click_gate.h
+PORTAL_CLICK_GATE_BIN := test_portal_click_gate_bin
+PORTAL_CLICK_GATE_INCLUDES := $(INCLUDES)
+
+test_portal_click_gate/test.o: test_portal_click_gate.cpp $(PORTAL_CLICK_GATE_HDR) Makefile
+	@mkdir -p $(@D)
+	$(CXX) $(CXXFLAGS) $(PORTAL_CLICK_GATE_INCLUDES) -pthread -MMD -MP -MF $@.d -c $< -o $@
+
+test_portal_click_gate/gate.o: $(PORTAL_CLICK_GATE_SRC) $(PORTAL_CLICK_GATE_HDR) Makefile
+	@mkdir -p $(@D)
+	$(CXX) $(CXXFLAGS) $(PORTAL_CLICK_GATE_INCLUDES) -pthread -MMD -MP -MF $@.d -c $< -o $@
+
+$(PORTAL_CLICK_GATE_BIN): $(PORTAL_CLICK_GATE_OBJS) Makefile
+	$(CXX) $(CXXFLAGS) $(PORTAL_CLICK_GATE_INCLUDES) $(PORTAL_CLICK_GATE_OBJS) -pthread -o $@
+
+.PHONY: test_portal_click_gate
+test_portal_click_gate: $(PORTAL_CLICK_GATE_BIN)
+	@./$(PORTAL_CLICK_GATE_BIN)
+
+# Ingest serial com token/resultado por evento (D1-08): segmentacao fail-fast,
+# timeout retido + reaper bounded, release em todo terminal.
+SERIAL_KEYBOARD_SRC := ../../../components/cyberdeck/src/apps/serial/cyberdeck_serial_keyboard.cpp
+SERIAL_KEYBOARD_HDR := ../../../components/cyberdeck/include/apps/serial/cyberdeck_serial_keyboard.h
+SERIAL_KEYBOARD_BIN := test_serial_keyboard_bin
+SERIAL_KEYBOARD_INCLUDES := $(INCLUDES)
+
+test_serial_keyboard/test.o: test_serial_keyboard.cpp $(SERIAL_KEYBOARD_HDR) Makefile
+	@mkdir -p $(@D)
+	$(CXX) $(CXXFLAGS) $(SERIAL_KEYBOARD_INCLUDES) -pthread -MMD -MP -MF $@.d -c $< -o $@
+
+test_serial_keyboard/keyboard.o: $(SERIAL_KEYBOARD_SRC) $(SERIAL_KEYBOARD_HDR) Makefile
+	@mkdir -p $(@D)
+	$(CXX) $(CXXFLAGS) $(SERIAL_KEYBOARD_INCLUDES) -pthread -MMD -MP -MF $@.d -c $< -o $@
+
+$(SERIAL_KEYBOARD_BIN): $(SERIAL_KEYBOARD_OBJS) Makefile
+	$(CXX) $(CXXFLAGS) $(SERIAL_KEYBOARD_INCLUDES) $(SERIAL_KEYBOARD_OBJS) -pthread -o $@
+
+.PHONY: test_serial_keyboard
+test_serial_keyboard: $(SERIAL_KEYBOARD_BIN)
+	@./$(SERIAL_KEYBOARD_BIN)
+
+CONTROL_INPUT_SRC := ../../../components/cyberdeck/src/apps/control/cyberdeck_control_input.cpp
+CONTROL_INPUT_HDR := ../../../components/cyberdeck/include/apps/control/cyberdeck_control_input.h
+CONTROL_INPUT_BIN := test_control_input_bin
+CONTROL_INPUT_INCLUDES := $(INCLUDES)
+
+test_control_input/test.o: test_control_input.cpp $(CONTROL_INPUT_HDR) $(SERIAL_KEYBOARD_HDR) Makefile
+	@mkdir -p $(@D)
+	$(CXX) $(CXXFLAGS) $(CONTROL_INPUT_INCLUDES) -pthread -MMD -MP -MF $@.d -c $< -o $@
+
+test_control_input/input.o: $(CONTROL_INPUT_SRC) $(CONTROL_INPUT_HDR) $(SERIAL_KEYBOARD_HDR) Makefile
+	@mkdir -p $(@D)
+	$(CXX) $(CXXFLAGS) $(CONTROL_INPUT_INCLUDES) -pthread -MMD -MP -MF $@.d -c $< -o $@
+
+test_control_input/keyboard.o: $(SERIAL_KEYBOARD_SRC) $(SERIAL_KEYBOARD_HDR) Makefile
+	@mkdir -p $(@D)
+	$(CXX) $(CXXFLAGS) $(CONTROL_INPUT_INCLUDES) -pthread -MMD -MP -MF $@.d -c $< -o $@
+
+$(CONTROL_INPUT_BIN): $(CONTROL_INPUT_OBJS) Makefile
+	$(CXX) $(CXXFLAGS) $(CONTROL_INPUT_INCLUDES) $(CONTROL_INPUT_OBJS) -pthread -o $@
+
+.PHONY: test_control_input
+test_control_input: $(CONTROL_INPUT_BIN)
+	@./$(CONTROL_INPUT_BIN)
+
+# Contrato estrutural do wiring do fence na UI real (sem chamar o fence).
+test_portal_lifecycle_contract: test_portal_lifecycle_contract.py ../../../components/cyberdeck/src/apps/portal/cyberdeck_portal_lifecycle.cpp ../../../components/cyberdeck/include/apps/portal/cyberdeck_portal_lifecycle.h ../../../components/cyberdeck/src/platform/display/cyberdeck_ui.cpp Makefile
+	$(PYTHON) test_portal_lifecycle_contract.py
+
+test_portal_http_contract: test_portal_http_contract.py ../../../components/cyberdeck/src/apps/portal/cyberdeck_portal_http.cpp Makefile
+	$(PYTHON) test_portal_http_contract.py
+test_portal_input_fence_contract: test_portal_input_fence_contract.py ../../../components/cyberdeck/src/platform/display/cyberdeck_ui.cpp ../../../components/cyberdeck/include/apps/portal/cyberdeck_portal_input_fence.h ../../../components/cyberdeck/src/apps/portal/cyberdeck_portal_input_fence.cpp ../../../components/cyberdeck/include/apps/portal/cyberdeck_portal_input_fence_ui.h Makefile
+	$(PYTHON) test_portal_input_fence_contract.py
+
+# Contrato estrutural do drain de clique bounded (NEG-CLICK-DRAIN-DEADLINE-01/05/18/20):
+# fence antes das leituras, deadline antes/depois, getters sem mutex, drain nao
+# destrutivo e invariante de claim/reserva sem falso ACK.
+test_serial_click_drain_contract: test_serial_click_drain_contract.py ../../../components/cyberdeck/src/platform/display/cyberdeck_serial_click_injector.cpp ../../../components/cyberdeck/include/platform/display/cyberdeck_serial_click_injector.h ../../../components/cyberdeck/src/apps/portal/cyberdeck_portal_click_gate.cpp ../../../components/cyberdeck/include/apps/portal/cyberdeck_portal_click_gate.h Makefile
+	$(PYTHON) test_serial_click_drain_contract.py
+
+# Lifecycle/admissao do worker survey export (NEG-SURVEY-QUIESCE-01..11):
+# fence + admit/commit + enqueue no mesmo dominio, cancelamento do job gated,
+# ACK de I/O independente do pump e quiesce bounded/sticky.
+WIFI_SURVEY_LIFECYCLE_SRC := ../../../components/cyberdeck/src/apps/wifi/cyberdeck_wifi_survey_export_lifecycle.cpp
+WIFI_SURVEY_LIFECYCLE_HDR := ../../../components/cyberdeck/include/apps/wifi/cyberdeck_wifi_survey_export_lifecycle.h
+WIFI_SURVEY_LIFECYCLE_BIN := test_wifi_survey_export_lifecycle_bin
+WIFI_SURVEY_LIFECYCLE_INCLUDES := $(INCLUDES)
+
+test_wifi_survey_export_lifecycle/test.o: test_wifi_survey_export_lifecycle.cpp $(WIFI_SURVEY_LIFECYCLE_HDR) Makefile
+	@mkdir -p $(@D)
+	$(CXX) $(CXXFLAGS) $(WIFI_SURVEY_LIFECYCLE_INCLUDES) -pthread -MMD -MP -MF $@.d -c $< -o $@
+
+test_wifi_survey_export_lifecycle/lifecycle.o: $(WIFI_SURVEY_LIFECYCLE_SRC) $(WIFI_SURVEY_LIFECYCLE_HDR) Makefile
+	@mkdir -p $(@D)
+	$(CXX) $(CXXFLAGS) $(WIFI_SURVEY_LIFECYCLE_INCLUDES) -pthread -MMD -MP -MF $@.d -c $< -o $@
+
+$(WIFI_SURVEY_LIFECYCLE_BIN): $(WIFI_SURVEY_LIFECYCLE_OBJS) Makefile
+	$(CXX) $(CXXFLAGS) $(WIFI_SURVEY_LIFECYCLE_INCLUDES) $(WIFI_SURVEY_LIFECYCLE_OBJS) -pthread -o $@
+
+.PHONY: test_wifi_survey_export_lifecycle
+test_wifi_survey_export_lifecycle: $(WIFI_SURVEY_LIFECYCLE_BIN)
+	@./$(WIFI_SURVEY_LIFECYCLE_BIN)
+
+.PHONY: test_portal_fat
+test_portal_fat: test_portal_fat_bin
+	@./test_portal_fat_bin
 
 # Upload autenticado: mensagem com dominio separado, validador de nome/tamanho,
 # digest incremental e maquina de estados de publicacao com sinks injetados.
@@ -2573,13 +3133,28 @@ imu_sensor_contract: imu_sensor_contract.py ../../../components/cyberdeck/src/pl
 # Structural host-side TDD contract for the physical keyboard/UI seam.  The
 # UI is not linkable on host; this test checks the real source and intentionally
 # remains RED until the bounded lv_async_call handoff is implemented.
-test_keyboard_input_contract: test_keyboard_input_contract.py ../../../components/cyberdeck/src/platform/display/cyberdeck_ui.cpp ../../../components/cyberdeck/src/platform/input/cyberdeck_keyboard_dispatch.cpp ../../../components/cyberdeck/src/platform/input/tab5_keyboard.cpp ../../../components/cyberdeck/src/platform/input/tab5_keyboard_keys.cpp
+test_keyboard_input_contract: test_keyboard_input_contract.py ../../../components/cyberdeck/src/platform/display/cyberdeck_ui.cpp ../../../components/cyberdeck/src/platform/input/cyberdeck_keyboard_dispatch.cpp ../../../components/cyberdeck/src/platform/input/tab5_keyboard.cpp ../../../components/cyberdeck/src/platform/input/tab5_keyboard_keys.cpp ../../../components/cyberdeck/include/platform/input/cyberdeck_keyboard_dispatch.h ../../../components/cyberdeck/include/platform/input/cyberdeck_keyboard_dispatch_physical.h
 	$(PYTHON) test_keyboard_input_contract.py
 
 # Structural host-side contract for every partial cyberdeck_ui_init resource
 # allocation path.  It checks complete cleanup and zeroing of all handles.
 test_ui_resource_contract: test_ui_resource_contract.py ../../../components/cyberdeck/src/platform/display/cyberdeck_ui.cpp ../../../components/cyberdeck/src/platform/input/cyberdeck_keyboard_dispatch.cpp Makefile
 	$(PYTHON) test_ui_resource_contract.py
+
+test_ui_resource_presence_contract: test_ui_resource_presence_contract.py ../../../components/cyberdeck/src/platform/display/cyberdeck_ui.cpp ../../../components/cyberdeck/include/platform/display/cyberdeck_ui.h ../../../components/cyberdeck/src/apps/system/cyberdeck_service_ports.cpp ../../../components/cyberdeck/include/apps/system/cyberdeck_service_ports.h Makefile
+	$(PYTHON) test_ui_resource_presence_contract.py
+
+test_ui_failure_binding_contract: test_ui_failure_binding_contract.py ../../../main/app_main.cpp ../../../components/cyberdeck/src/platform/display/cyberdeck_ui.cpp ../../../components/cyberdeck/include/platform/display/cyberdeck_ui.h Makefile
+	$(PYTHON) test_ui_failure_binding_contract.py
+
+test_time_sync_stop_ack_contract: test_time_sync_stop_ack_contract.py ../../../components/cyberdeck/src/apps/system/cyberdeck_time_sync.cpp ../../../components/cyberdeck/src/apps/system/cyberdeck_system_apps.cpp ../../../components/cyberdeck/src/platform/power/cyberdeck_poweroff.cpp Makefile
+	$(PYTHON) test_time_sync_stop_ack_contract.py
+
+test_wifi_state_callback_remove_contract: test_wifi_state_callback_remove_contract.py ../../../components/cyberdeck/src/apps/wifi/wifi_mgr.cpp ../../../components/cyberdeck/include/apps/wifi/wifi_mgr.h ../../../components/cyberdeck/src/apps/system/cyberdeck_service_ports.cpp ../../../components/cyberdeck/src/platform/display/cyberdeck_ui.cpp Makefile
+	$(PYTHON) test_wifi_state_callback_remove_contract.py
+
+test_wifi_survey_quiesce_contract: test_wifi_survey_quiesce_contract.py ../../../components/cyberdeck/src/platform/display/cyberdeck_ui.cpp ../../../components/cyberdeck/src/apps/wifi/cyberdeck_wifi_survey_export_lifecycle.cpp ../../../components/cyberdeck/include/apps/wifi/cyberdeck_wifi_survey_export_lifecycle.h Makefile
+	$(PYTHON) test_wifi_survey_quiesce_contract.py
 
 test_local_prompt_contract: local_prompt_contract.py ../../../components/cyberdeck/src/platform/display/cyberdeck_ui.cpp $(SHELL_CONSOLE_SRC) $(SHELL_CONSOLE_HDR) $(SESSION_SRC) $(TERMINAL_SCROLLBACK_SRC) $(TERMINAL_SCROLLBACK_HDR)
 	$(PYTHON) local_prompt_contract.py
@@ -2813,16 +3388,18 @@ test_ble_background: test_ble_background_bin
 	@./test_ble_background_bin
 
 .PHONY: test_keyboard_dispatch
-test_keyboard_dispatch/test.o: test_keyboard_dispatch.cpp shim/full/lvgl.h shim/full/esp_lvgl_port.h shim/full/freertos/FreeRTOS.h shim/full/freertos/queue.h shim/full/freertos/semphr.h Makefile
-	@mkdir -p $(@D)
-	$(CXX) -std=c++17 -Wall -Wextra -Werror -O0 --coverage -fsanitize=address,undefined -Ishim/full -I../../../components/cyberdeck/include -MMD -MP -MF $@.d -c $< -o $@
+DISPATCH_REAL_SHIM := shim/dispatch_real/freertos/FreeRTOS.h shim/dispatch_real/freertos/task.h shim/dispatch_real/freertos/semphr.h shim/dispatch_real/freertos/queue.h
 
-test_keyboard_dispatch/keyboard_dispatch.o: $(KEYBOARD_DISPATCH_SRC) shim/full/lvgl.h shim/full/esp_lvgl_port.h shim/full/freertos/FreeRTOS.h shim/full/freertos/queue.h shim/full/freertos/semphr.h Makefile
+test_keyboard_dispatch/test.o: test_keyboard_dispatch.cpp shim/full/lvgl.h shim/full/esp_lvgl_port.h shim/full/freertos/FreeRTOS.h shim/full/freertos/queue.h shim/full/freertos/semphr.h $(DISPATCH_REAL_SHIM) Makefile
 	@mkdir -p $(@D)
-	$(CXX) -std=c++17 -Wall -Wextra -Werror -O0 --coverage -fsanitize=address,undefined -Ishim/full -I../../../components/cyberdeck/include -MMD -MP -MF $@.d -c $< -o $@
+	$(CXX) -std=c++17 -Wall -Wextra -Werror -O0 --coverage -fsanitize=address,undefined -Ishim/dispatch_real -Ishim/full -I../../../components/cyberdeck/include -MMD -MP -MF $@.d -c $< -o $@
+
+test_keyboard_dispatch/keyboard_dispatch.o: $(KEYBOARD_DISPATCH_SRC) shim/full/lvgl.h shim/full/esp_lvgl_port.h shim/full/freertos/FreeRTOS.h shim/full/freertos/queue.h shim/full/freertos/semphr.h $(DISPATCH_REAL_SHIM) Makefile
+	@mkdir -p $(@D)
+	$(CXX) -std=c++17 -Wall -Wextra -Werror -O0 --coverage -fsanitize=address,undefined -Ishim/dispatch_real -Ishim/full -I../../../components/cyberdeck/include -MMD -MP -MF $@.d -c $< -o $@
 
 test_keyboard_dispatch_bin: $(KEYBOARD_DISPATCH_MIG_OBJS) Makefile
-	$(CXX) -std=c++17 -Wall -Wextra -Werror -O0 --coverage -fsanitize=address,undefined -Ishim/full -I../../../components/cyberdeck/include $(KEYBOARD_DISPATCH_MIG_OBJS) -o $@
+	$(CXX) -std=c++17 -Wall -Wextra -Werror -O0 --coverage -fsanitize=address,undefined -Ishim/dispatch_real -Ishim/full -I../../../components/cyberdeck/include $(KEYBOARD_DISPATCH_MIG_OBJS) -o $@
 
 test_keyboard_dispatch: test_keyboard_dispatch_bin
 	@./test_keyboard_dispatch_bin
@@ -3408,6 +3985,10 @@ test_music_command_controller_bin: test_music_command_controller.cpp $(MUSIC_COM
 	$(CXX) $(CXXFLAGS) -I../../../components/cyberdeck/include test_music_command_controller.cpp $(MUSIC_COMMAND_INPUT_SRC) -o $@
 
 test: test-build
+	# The console command TUs are linked only by this block, so it runs before the
+	# other targets: a later failing contract cannot strip their gcovr coverage.
+	@echo "==> Executando testes das aplicacoes de console (manifests proprios)"
+	@$(MAKE) --no-print-directory test_console_apps
 	@$(MAKE) --no-print-directory test_image_bmp
 	@$(MAKE) --no-print-directory test_image_fit
 	@$(MAKE) --no-print-directory test_image_formats
@@ -3596,6 +4177,44 @@ test: test-build
 	@$(MAKE) --no-print-directory test_control_protocol
 	@echo "==> Executando protocolo puro do upload autenticado (stream/digest)"
 	@$(MAKE) --no-print-directory test_control_upload_protocol
+	@echo "==> Executando política pura do portal SD"
+	@$(MAKE) --no-print-directory test_portal_policy
+	@echo "==> Executando path/list/download puro do portal SD"
+	@$(MAKE) --no-print-directory test_portal_fs
+	@echo "==> Executando conversão de nomes CP437 do portal SD"
+	@$(MAKE) --no-print-directory test_portal_names
+	@echo "==> Executando adapter FAT somente leitura do portal SD"
+	@$(MAKE) --no-print-directory test_portal_fat
+	@echo "==> Executando seleção/multi-delete pura do portal SD"
+	@$(MAKE) --no-print-directory test_portal_mdelete
+	@echo "==> Executando upload puro do portal SD"
+	@$(MAKE) --no-print-directory test_portal_upload
+	@echo "==> Executando lifecycle mbedtls do adapter FAT (host)"
+	@$(MAKE) --no-print-directory test_portal_fat_mbedtls
+	@echo "==> Executando handoff puro do portal"
+	@$(MAKE) --no-print-directory test_portal_handoff
+	@echo "==> Executando adapter ESP do launcher do handoff (host)"
+	@$(MAKE) --no-print-directory test_portal_launch_adapter
+	@echo "==> Executando politica pura do fence de input do portal"
+	@$(MAKE) --no-print-directory test_wifi_state_listener_registry
+	@$(MAKE) --no-print-directory test_wifi_stop_lifecycle
+	@$(MAKE) --no-print-directory test_wifi_stop_runner
+	@$(MAKE) --no-print-directory test_wifi_stop_runner_contract
+	@$(MAKE) --no-print-directory test_wifi_start_runner
+	@$(MAKE) --no-print-directory test_wifi_start_runner_contract
+	@$(MAKE) --no-print-directory test_deinit_coordinator
+	@$(MAKE) --no-print-directory test_ui_failure_ack
+	@$(MAKE) --no-print-directory test_ui_failure_ack_click
+	@$(MAKE) --no-print-directory test_portal_click_gate
+	@$(MAKE) --no-print-directory test_portal_input_fence
+	@$(MAKE) --no-print-directory test_serial_keyboard
+	@$(MAKE) --no-print-directory test_control_input
+	@$(MAKE) --no-print-directory test_portal_input_fence_contract
+	@$(MAKE) --no-print-directory test_portal_lifecycle_contract
+	@$(MAKE) --no-print-directory test_portal_http_contract
+	@$(MAKE) --no-print-directory test_serial_click_drain_contract
+	@echo "==> Executando lifecycle do worker survey export (host)"
+	@$(MAKE) --no-print-directory test_wifi_survey_export_lifecycle
 	@echo "==> Executando contrato estrutural do canal HTTP de comandos"
 	@$(MAKE) --no-print-directory test_control_http_contract
 	@echo "==> Executando contrato do upload autenticado"
@@ -3630,6 +4249,11 @@ test: test-build
 	@$(MAKE) --no-print-directory test_keyboard_input_contract
 	@echo "==> Executando contrato de cleanup parcial da inicializacao da UI"
 	@$(MAKE) --no-print-directory test_ui_resource_contract
+	@$(MAKE) --no-print-directory test_ui_resource_presence_contract
+	@$(MAKE) --no-print-directory test_ui_failure_binding_contract
+	@$(MAKE) --no-print-directory test_wifi_survey_quiesce_contract
+	@$(MAKE) --no-print-directory test_wifi_state_callback_remove_contract
+	@$(MAKE) --no-print-directory test_time_sync_stop_ack_contract
 	@echo "==> Executando contrato estrutural da saida do terminal SSH"
 	@$(MAKE) --no-print-directory test_terminal_output_contract
 	@echo "==> Executando o seam de gap da saida SSH (REQ-01/02/03/04)"
@@ -3733,8 +4357,6 @@ test: test-build
 	@$(MAKE) --no-print-directory test_ble_background_contract
 	@echo "==> Executando contrato de nomes de bonds BLE"
 	@$(MAKE) --no-print-directory test_ble_bond_name_contract
-	@echo "==> Executando testes das aplicacoes de console (manifests proprios)"
-	@$(MAKE) --no-print-directory test_console_apps
 	# Keep the known IMU contract last so unrelated task tests run first;
 	# it remains a separate, non-masked gate.
 	@echo "==> Executando contrato IMU preexistente isolado (fora do escopo)"
@@ -3884,6 +4506,6 @@ clean:
 	rm -rf test_console_dispatch test_editor_model test_time_sync test_shell_utils test_sd_package test_resource_catalog test_netdiag_dns_adapter test_netdiag_https_adapter test_netdiag_app test_shell_session test_shell_help test_app_runtime test_runtime_sdk test_storage_facade test_phase9_capabilities test_demo_app test_shell_app test_window_manager test_local_shell test_shell_completion test_cat_multiline test_help_unification test_battery_protection test_cat_worker test_ble_background test_keyboard_dispatch test_display_views test_known_hosts_file test_poweroff test_expander_broker
 	rm -f $(BINS) test_app_runtime_tsan test_screen_off_active_tsan $(CAT_RUNTIME_OBJS) ./*.gcda ./*.gcno ./*.gcov
 	rm -rf $(IMAGE_VENDOR_DIR)
-	rm -rf test_keymap test_screenshot_bmp test_orientation test_control_protocol test_control_upload
+	rm -rf test_ui_failure_ack rm -rf test_ui_failure_ack_click rm -rf test_wifi_stop_runner rm -rf test_wifi_start_runner rm -rf test_deinit_coordinator rm -rf test_wifi_stop_lifecycle rm -rf test_keymap test_screenshot_bmp test_orientation test_control_protocol test_control_upload test_portal_policy test_portal_fs test_portal_names test_portal_fat test_portal_mdelete test_portal_upload test_portal_handoff test_portal_launch_adapter test_portal_input_fence test_wifi_state_listener_registry test_portal_click_gate test_serial_keyboard test_control_input test_wifi_survey_export_lifecycle test_portal_fat_mbedtls
 	rm -rf test_screen_protection test_wifi_audit test_wifi_audit_persistence test_wifi_audit_save test_serial_ndjson_dispatch test_serial_screen_guard test_serial_screen_dump test_serial_cli_tolerance test_serial_sysinfo_wifi test_serial_term_dump test_fs_write_dispatch test_save_sidecar_recovery test_wifi_survey_export_controller test_netdiag_controller test_netdiag_tcp_adapter test_netdiag_dns_adapter test_netdiag_app test_event_log_runtime test_sd_io_coordinator test_battery_contract test_battery_soc test_battery_view test_battery_json test_ble_types test_ble_state_machine test_ble_event_dispatch test_ble_store test_ble_command_parse test_terminal_scrollback test_wifi_survey test_recovery_policy test_wifi_event_dispatch test_wifi_persistence_queue test_wifi_persistence_coordination test_clock_formatter test_terminal_filter test_edit_line test_wifi_indicator_state test_wifi_icon_layout test_wifi_menu test_history test_keyboard_event test_event_log_recent test_wifi_state_machine test_net_coordinator test_ssh_line_composer .objects
 	rm -f $(LEGACY_TEST_ARTIFACTS)

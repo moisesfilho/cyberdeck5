@@ -76,7 +76,7 @@ def main() -> None:
 
     screenshot = source("apps/screenshot/screenshot_server.cpp")
     assert "s_stop_requested.store(true" in screenshot
-    assert "s_quarantined = true" in screenshot[screenshot.index("esp_err_t screenshot_server_stop("):]
+    assert "s_quarantined.store(true, std::memory_order_release)" in screenshot[screenshot.index("esp_err_t screenshot_server_stop("):]
     print("PASS: OS phase-2 ownership, boot, bounded queues and teardown contracts")
 
 

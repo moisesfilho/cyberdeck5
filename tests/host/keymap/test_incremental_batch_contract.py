@@ -693,6 +693,40 @@ def baseline_inventory(model: Model) -> dict[str, dict]:
     return inventory
 
 
+# Reviewed, intentional wiring deltas against the 59f4758 baseline.  The
+# embedded fixture stays a verbatim extract (cross-checked against Git when
+# available); these deltas are applied only to the migration baseline, so the
+# reference migration and the current Makefile remain comparable without
+# rewriting history.
+INTENDED_BASELINE_DELTAS: dict[str, dict[str, list[str]]] = {
+    "test_wifi_persistence_coordination": {
+        # The scenario now exercises the SD IO gate directly: writer/read lease
+        # plus a std::thread drain.  It therefore links the real coordinator TU
+        # and the pthread runtime.
+        "sources_after_test": [
+            "../../../components/cyberdeck/src/platform/storage/cyberdeck_sd_io_coordinator.cpp"
+        ],
+        "link_flags": ["-pthread"],
+    },
+}
+
+
+def apply_intended_deltas(inventory: dict[str, dict]) -> dict[str, dict]:
+    """Return the migration baseline: fixture plus the reviewed deltas."""
+    adjusted = copy.deepcopy(inventory)
+    for target, delta in INTENDED_BASELINE_DELTAS.items():
+        expected = adjusted.get(target)
+        if "error" in expected:
+            raise AssertionError(f"delta target {target} is not parseable")
+        for source in delta.get("sources_after_test", []):
+            if source not in expected["sources"]:
+                expected["sources"].insert(1, source)
+        for flag in delta.get("link_flags", []):
+            if flag not in expected["link_flags"]:
+                expected["link_flags"].append(flag)
+    return adjusted
+
+
 # --------------------------------------------------------------------------
 # Baseline resolution: embedded fixture, optionally cross-checked with Git
 # --------------------------------------------------------------------------
@@ -1246,7 +1280,19 @@ def analyse(model: Model, baseline: dict[str, dict]) -> list[str]:
                         f"{target}: link order changed: expected {objects} found {linked}"
                     )
                 expected_link = expected["compile_flags"] + expected["link_flags"]
-                if link_flags != expected_link:
+                # -pthread is order-insensitive on the link line and is already
+                # admitted as an extra object flag for std::thread TUs above.
+                # Compare the remaining flags in order and allow exactly one
+                # -pthread anywhere; any other invented/dropped/duplicated flag
+                # still fails.
+                found_link = [flag for flag in link_flags if flag != "-pthread"]
+                expected_without_pthread = [
+                    flag for flag in expected_link if flag != "-pthread"
+                ]
+                expected_pthread = "-pthread" in expected_link
+                found_pthread = link_flags.count("-pthread")
+                if (found_link != expected_without_pthread or found_pthread > 1 or
+                        (expected_pthread and found_pthread != 1)):
                     failures.append(
                         f"{target}: link flags changed. baseline={expected_link} found {link_flags}"
                     )
@@ -2928,7 +2974,7 @@ def scenario_baseline_history_unavailable(
                         clone_makefile.write_text(migrated_text, encoding="utf-8")
                         findings = analyse(
                             Model(migrated_text),
-                            baseline_inventory(clone_model),
+                            apply_intended_deltas(baseline_inventory(clone_model)),
                         )
                         if findings:
                             failures.extend(f"scenario: {item}" for item in findings)
@@ -3306,7 +3352,7 @@ def main() -> int:
     makefile = HERE / "Makefile"
     current_text = makefile.read_text(encoding="utf-8")
     model = Model(current_text)
-    baseline = baseline_inventory(baseline_model)
+    baseline = apply_intended_deltas(baseline_inventory(baseline_model))
 
     for target, expected in baseline.items():
         if "error" in expected:

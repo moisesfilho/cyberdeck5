@@ -6,6 +6,7 @@
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstring>
 #include <deque>
@@ -40,6 +41,8 @@ static thread_local host_task *current_task = nullptr;
 namespace {
 std::mutex log_hook_mutex;
 vprintf_like_t current_vprintf = nullptr;
+std::atomic<unsigned> mount_calls{0};
+std::atomic<bool> sd_handle_present{true};
 std::mutex ticks_mutex;
 TickType_t ticks = 0;
 std::mutex waits_mutex;
@@ -476,11 +479,15 @@ int64_t esp_timer_get_time(void) {
     return static_cast<int64_t>(xTaskGetTickCount()) * 1000;
 }
 void *bsp_sdcard_get_handle(void) {
-    return reinterpret_cast<void *>(1);
+    return sd_handle_present.load() ? reinterpret_cast<void *>(1) : nullptr;
 }
 esp_err_t bsp_sdcard_mount(void) {
+    ++mount_calls;
     return ESP_OK;
 }
+unsigned event_log_shim::sd_mount_calls() { return mount_calls.load(); }
+void event_log_shim::reset_sd_mount_calls() { mount_calls = 0; }
+void event_log_shim::set_sd_handle_present(bool present) { sd_handle_present = present; }
 vprintf_like_t esp_log_set_vprintf(vprintf_like_t hook) {
     std::lock_guard<std::mutex> lock(log_hook_mutex);
     const auto previous = current_vprintf;

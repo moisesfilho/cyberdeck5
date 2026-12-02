@@ -1,4 +1,9 @@
 #pragma once
+
+#ifndef portMAX_DELAY
+#define portMAX_DELAY 0xFFFFFFFFu
+#endif
+
 #include <stdint.h>
 typedef uint32_t TickType_t;
 typedef int BaseType_t;

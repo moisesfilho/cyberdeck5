@@ -145,7 +145,7 @@ def main() -> int:
     ui_deinit = function_body(ui, 'extern "C" void cyberdeck_ui_deinit(void)')
     require("destroy_ui_resource_handles()" in ui_deinit,
             "UI deinit must release the composition resources")
-    handles = function_body(ui, "void destroy_ui_resource_handles()")
+    handles = function_body(ui, "bool destroy_ui_resource_handles()")
     require("s_shell_app.detach_console()" in handles,
             "UI teardown must detach the shell console so the passkey is wiped")
 

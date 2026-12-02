@@ -1,4 +1,5 @@
 #include "apps/runtime/cyberdeck_app_runtime.h"
+#include "apps/portal/cyberdeck_portal_app.h"
 
 #include <atomic>
 #include <chrono>
@@ -442,7 +443,7 @@ class recording_logger final : public cyberdeck_apps::logger {
 constexpr const char *k_registry_full_ids[] = {
     "full.app00", "full.app01", "full.app02", "full.app03", "full.app04", "full.app05", "full.app06", "full.app07",
     "full.app08", "full.app09", "full.app10", "full.app11", "full.app12", "full.app13", "full.app14", "full.app15",
-    "full.app16", "full.app17", "full.app18", "full.app19", "full.app20",
+    "full.app16", "full.app17", "full.app18", "full.app19", "full.app20", "full.app21",
 };
 static_assert(sizeof(k_registry_full_ids) / sizeof(k_registry_full_ids[0]) ==
                   cyberdeck_apps::k_max_applications,
@@ -455,6 +456,27 @@ bool wait_for(std::condition_variable &cv, std::unique_lock<std::mutex> &lock, c
 } // namespace
 
 int main() {
+    {
+        cyberdeck_apps::runtime portal_runtime;
+        configurable_app wifi("cyberdeck.wifi");
+        wifi.manifest_.type = cyberdeck_apps::app_type::service;
+        cyberdeck_portal::application portal;
+        check(portal_runtime.register_application(wifi) && portal_runtime.register_application(portal),
+              "portal manifest and its Wi-Fi dependency register");
+        check(portal_runtime.start_all() && portal.running(), "portal service starts without SD I/O");
+        check(portal_runtime.execute_line("portal").status == cyberdeck_apps::result_status::rejected,
+              "unbound portal command fails closed without opening an HTTP listener");
+        portal.bind_open(+[]() -> bool { return true; });
+        check(portal_runtime.execute_line("portal  ").status == cyberdeck_apps::result_status::handled,
+              "portal command requests asynchronous activation with trailing whitespace");
+        check(portal_runtime.execute_line("portal").status == cyberdeck_apps::result_status::rejected,
+              "duplicate portal command cannot schedule a second handoff");
+        check(!portal_runtime.stop_application("cyberdeck.portal"),
+              "portal service cannot stop before the close acknowledgement");
+        portal.mark_closed();
+        check(portal_runtime.stop_application("cyberdeck.portal"),
+              "verified close allows the portal service to stop");
+    }
     cyberdeck_apps::runtime runtime;
     fake_app app;
     dependent_app dependent;

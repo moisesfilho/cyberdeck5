@@ -100,3 +100,48 @@ esse diretório/nome; ambas as políticas compartilham validação confinada,
 transação, lease/fence WRITE, sidecars temporários/backup e rollback FatFS. O
 contrato não promete atomicidade POSIX. Falha de write/fsync/close/rename ou
 rollback nunca é reportada como exportação bem-sucedida.
+
+## Limitação declarada do deadline do stop (W-runner, B5)
+
+`wifi_mgr_stop` delega a orquestração ao `cyberdeck_wifi_runner` (portas ESP
+estreitas e tipadas; `cyberdeck_wifi_lifecycle` continua a única máquina de
+fases). O contrato de `stopped` é exatamente:
+
+O deadline do stop limita apenas as esperas controladas pelo runner/adapters
+(lock de scan, quiesce de listeners, quiesce/join dos workers, wipe com mutex e
+delete de timers). Ele NAO limita a execucao de `esp_wifi_stop`,
+`esp_wifi_deinit`, `esp_netif_destroy`, `esp_event_loop_delete_default` nem o
+chaveamento de energia do radio, porque essas APIs nao expoem timeout nem ACK
+verificavel. Portanto `stopped` significa: todas as esperas do runner concluidas
+dentro do orcamento E todas as chamadas de teardown retornaram
+`confirmed`/`benign_absent`; nao e prova end-to-end de que driver/netif/event loop
+terminaram em tempo limitado.
+
+Consequência operacional: um `ESP_ERR_TIMEOUT`/`ESP_ERR_INVALID_STATE` no stop
+retém jobs, fila, mutex e handles para retry — nunca publica `stopped` com
+teardown incerto. As chamadas de teardown usam uma allowlist explícita de erros
+benignos (`ESP_ERR_WIFI_NOT_STARTED`, `ESP_ERR_WIFI_NOT_INIT`,
+`ESP_ERR_NOT_FOUND` no unregister e `ESP_ERR_INVALID_STATE` no event loop) e
+qualquer outro código falha fechado.
+
+## Start/rollback do manager Wi-Fi (W-runner, slice 2)
+
+`wifi_mgr_start` delega a orquestração de criação e rollback ao
+`cyberdeck_wifi_start_runner`, compartilhando o vocabulário de portas e a única
+máquina de fases `cyberdeck_wifi_lifecycle` com o stop. O orçamento total é
+10.000 ms, derivado de `cyberdeck_wifi_runner::k_max_budget_ms`; o rollback de
+uma falha consome o saldo da mesma operação. A espera controlada de 500 ms para
+estabilização do rail, joins, wipe com mutex e remoção de timers usam o saldo
+restante. Sem saldo ou confirmação, o start falha fechado e retém os recursos
+em quarentena para retry explícito por `wifi_mgr_stop`; não há retry automático
+nem reboot. Falha de `xQueueReset` aborta antes de reabrir a admissão, publicar
+estado ou retornar sucesso.
+
+Limitação B5 análoga: o orçamento cobre somente esperas controladas pelo runner
+e adapters. Não limita nem comprova ACK end-to-end de
+`esp_hosted_init/connect_to_slave`, `esp_wifi_init/start/stop/deinit`,
+`esp_netif_destroy`, `esp_event_loop_delete_default` ou chaveamento de energia.
+`started` significa que a sequência controlada terminou, a fila foi resetada,
+a admissão foi reaberta e o snapshot coalescido foi publicado; rollback
+`stopped` significa que as etapas observáveis de teardown foram confirmadas.
+Nenhum dos estados prova prazo global do hardware/driver.

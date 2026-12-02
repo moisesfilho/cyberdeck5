@@ -20,12 +20,14 @@ bool wifi_status(wifi_status_t *out);
 esp_err_t wifi_scan(wifi_scan_cb_t callback, void *context);
 esp_err_t wifi_scan_passive(wifi_scan_cb_t callback, void *context);
 bool wifi_cancel_scan(wifi_scan_cb_t callback, void *context);
-void wifi_set_state_callback(wifi_state_cb_t callback, void *context);
+/* PRES: devolve o resultado do registro sem mudar o tratamento do caller. */
+esp_err_t wifi_set_state_callback(wifi_state_cb_t callback, void *context);
+esp_err_t wifi_remove_state_callback_bounded(wifi_state_cb_t callback, void *context, uint32_t timeout_ms);
 
 ssh_client_state_t ssh_state();
 ssh_client_generation_t ssh_generation();
-esp_err_t ssh_connect(const char *user, const char *host, int port,
-                      ssh_rx_cb_t data_callback, ssh_state_cb_t state_callback);
+esp_err_t ssh_connect(const char *user, const char *host, int port, ssh_rx_cb_t data_callback,
+                      ssh_state_cb_t state_callback);
 esp_err_t ssh_send_data(const char *data, std::size_t length);
 esp_err_t ssh_send_password(const char *password);
 void ssh_accept_host_key();

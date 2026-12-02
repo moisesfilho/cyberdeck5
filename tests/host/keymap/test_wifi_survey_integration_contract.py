@@ -33,13 +33,7 @@ def body(source, marker):
     return ""
 
 def braced_after(source, marker):
-    start = source.find(marker)
-    if start < 0:
-        return ""
-    opening = source.find("{", start)
-    if opening < 0:
-        return ""
-    return body(source[opening:], "{")
+    return body(source, marker)
 
 require("WIFI_SCAN_TYPE_PASSIVE" in MGR and "wifi_mgr_scan_passive" in MGR,
         "manager exposes passive scan configuration")
@@ -84,7 +78,7 @@ require(not re.search(r"esp_wifi_(connect|disconnect)\s*\(",
                       (ROOT / "components/cyberdeck/src/apps/wifi/cyberdeck_wifi_survey.cpp").read_text()),
         "pure survey model contains no association API")
 
-cleanup = body(UI, "void destroy_ui_resource_handles()")
+cleanup = body(UI, "bool destroy_ui_resource_handles()")
 cancel = body(UI, "bool cancel_wifi_survey_scan(bool wait_for_callback)")
 wait = body(UI, "bool wait_wifi_survey_callback(std::uint64_t sequence)")
 quiet_start = cleanup.find("if (survey_scan_quiet)")
@@ -144,9 +138,12 @@ require("s_wifi_survey_export_port.clear_staged()" in export and
         "string_wiper payload_wiper{payload}" in export and
         "string_wiper path_wiper{path}" in export,
         "temporary payload/path are wiped after admission, including rejected outcomes")
-require("xSemaphoreGive(committed_job->start_gate)" in port and
-        "ESP_LOGI(\"cyberdeck_ui\", \"wifi survey export accepted\")" in port and
-        port.index("wifi survey export accepted") < port.index("xSemaphoreGive(committed_job->start_gate)"),
+require("bool give_gate(std::uint32_t token, bool cancelled)" in port and
+        "gated_job->token != token" in port and
+        "xSemaphoreGive(job->start_gate)" in port and
+        'ESP_LOGI("cyberdeck_ui", "%s", cancelled ? "wifi survey export cancelled" : "wifi survey export accepted")'
+        in port and
+        port.index("wifi survey export accepted") < port.index("xSemaphoreGive(job->start_gate)"),
         "accepted job is committed and released exactly once after acceptance")
 require("xSemaphoreTake(owned_job->start_gate, portMAX_DELAY)" in worker and
         worker.index("xSemaphoreTake(owned_job->start_gate, portMAX_DELAY)") <
@@ -175,7 +172,7 @@ require(all(not re.search(r'payload|ssid|bssid|job->path|path\.c_str', line, re.
         "export diagnostic logs do not include SSID, BSSID, payload, or destination")
 
 init = body(UI, 'extern "C" esp_err_t cyberdeck_ui_init(')
-cleanup = body(UI, "void destroy_ui_resource_handles()")
+cleanup = body(UI, "bool destroy_ui_resource_handles()")
 require("WIFI_SURVEY_EXPORT_QUEUE_CAPACITY = 1" in UI and
         "xQueueCreate(WIFI_SURVEY_EXPORT_QUEUE_CAPACITY" in init and
         "xTaskCreate(wifi_survey_export_worker, \"wifi_survey_io\", 8192" in init,

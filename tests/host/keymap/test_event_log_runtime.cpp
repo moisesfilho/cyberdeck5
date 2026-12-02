@@ -1,5 +1,6 @@
 #include "event_log_shim/event_log_shim.h"
 #include "platform/logging/event_log.h"
+#include "platform/storage/cyberdeck_sd_io_coordinator.h"
 #include "esp_log.h"
 #include <algorithm>
 #include <atomic>
@@ -20,10 +21,13 @@
 #include <unistd.h>
 #include <vector>
 
+using namespace std::chrono_literals;
+
 namespace {
 std::mutex audit_mutex;
 std::condition_variable audit_cv;
 std::vector<std::string> audit;
+std::vector<std::string> recent_lines;
 std::mutex fsync_mutex;
 std::condition_variable fsync_cv;
 bool block_fsync = false, fsync_entered = false, release_fsync = false;
@@ -256,10 +260,357 @@ int main(int argc, char **argv) {
     const auto logs_path = std::string(root) + "/logs";
     assert(mkdir(logs_path.c_str(), 0700) == 0);
     assert(esp_log_set_vprintf(capture_serial) == nullptr);
+    static cyberdeck_sd_io::coordinator storage_coordinator;
+    cyberdeck_sd_io::bind_global(storage_coordinator);
     const std::string scenario = argc > 1 ? argv[1] : "default";
     if (scenario == "preinit") {
         assert(event_log_quiesce(1) == ESP_ERR_INVALID_STATE);
         std::puts("PASS: pre-init quiesce rejected");
+        std::fflush(stdout);
+        _exit(0);
+    }
+    if (scenario == "portal-pause-resume") {
+        std::atomic<bool> ticking{true};
+        std::thread clock([&] {
+            while (ticking.load(std::memory_order_relaxed)) {
+                event_log_shim::advance_ticks(1);
+                std::this_thread::sleep_for(1ms);
+            }
+        });
+        assert(event_log_init() == ESP_OK);
+        assert(event_log_write_durable('I', "portal", "before pause") == ESP_OK);
+        assert(event_log_portal_pause(2000) == ESP_OK);
+        assert(event_log_write_durable('I', "portal", "while paused") == ESP_ERR_INVALID_STATE);
+        const auto owner = storage_coordinator.begin_close();
+        assert(owner != 0);
+        assert(storage_coordinator.drain(owner, std::chrono::steady_clock::now() + 1s) ==
+               cyberdeck_sd_io::drain_result::drained);
+        cyberdeck_sd_io::portal_grant grant;
+        assert(storage_coordinator.issue_portal_grant(owner, 1, true, grant) ==
+               cyberdeck_sd_io::portal_grant_status::ok);
+        assert(event_log_text_size() == 0);
+        assert(event_log_portal_resume(100) == ESP_ERR_INVALID_STATE);
+        assert(!storage_coordinator.reopen_after_portal(owner));
+        assert(grant.revoke_and_drain(std::chrono::steady_clock::now() + 1s) ==
+               cyberdeck_sd_io::drain_result::drained);
+        assert(storage_coordinator.reopen_after_portal(owner));
+        assert(event_log_portal_resume(2000) == ESP_OK);
+        assert(event_log_write_durable('I', "portal", "after resume") == ESP_OK);
+        assert(event_log_quiesce(2000) == ESP_OK);
+        ticking.store(false, std::memory_order_relaxed);
+        clock.join();
+        std::puts("PASS: portal pause closes SD owners and resumes without reboot");
+        std::fflush(stdout);
+        _exit(0);
+    }
+    if (scenario == "mount-when-open") {
+        /* Negative control for fenced-mount: an admitted logger with no SD
+         * handle must actually attempt bsp_sdcard_mount, so the harness can
+         * observe the guard rather than a vacuous zero. */
+        event_log_shim::set_sd_handle_present(false);
+        event_log_shim::reset_sd_mount_calls();
+        assert(event_log_init() == ESP_OK);
+        event_log_write('E', "open-test", "mount allowed while admitted");
+        const auto deadline = std::chrono::steady_clock::now() + 1s;
+        while (std::chrono::steady_clock::now() < deadline) {
+            recent_lines.clear();
+            event_log_latest(8, [](const char *line, void *) { recent_lines.emplace_back(line); }, nullptr);
+            if (!recent_lines.empty()) break;
+            std::this_thread::sleep_for(1ms);
+        }
+        assert(!recent_lines.empty());
+        assert(event_log_shim::sd_mount_calls() >= 1);
+        std::puts("PASS: admitted event log attempts SD mount");
+        std::fflush(stdout);
+        _exit(0);
+    }
+    if (scenario == "fenced-mount") {
+        /* The coordinator is drained before the logger initialises and the SD
+         * handle is absent, so its first open attempt would call
+         * bsp_sdcard_mount without the CLOSED guard. */
+        event_log_shim::set_sd_handle_present(false);
+        const auto fence = storage_coordinator.begin_close();
+        assert(fence != 0);
+        assert(storage_coordinator.drain(fence, std::chrono::steady_clock::now()) == cyberdeck_sd_io::drain_result::drained);
+        event_log_shim::reset_sd_mount_calls();
+        assert(event_log_init() == ESP_OK);
+        event_log_write('E', "fenced-test", "retained in memory");
+        const auto deadline = std::chrono::steady_clock::now() + 1s;
+        while (std::chrono::steady_clock::now() < deadline) {
+            recent_lines.clear();
+            event_log_latest(8, [](const char *line, void *) { recent_lines.emplace_back(line); }, nullptr);
+            if (!recent_lines.empty()) break;
+            std::this_thread::sleep_for(1ms);
+        }
+        assert(!recent_lines.empty());
+        assert(event_log_shim::sd_mount_calls() == 0);
+        assert(!cyberdeck_sd_io::acquire_global(cyberdeck_sd_io::access::read));
+        assert(!cyberdeck_sd_io::acquire_global(cyberdeck_sd_io::access::write));
+        std::puts("PASS: fenced event log keeps memory records without remount");
+        std::fflush(stdout);
+        _exit(0);
+    }
+    if (scenario == "fenced-mounted") {
+        /* ACTIVE shape: the SD volume is already mounted, but the coordinator is
+         * drained. The logger must not reuse the existing handle to read or
+         * write the log; memory retention is the only allowed effect. */
+        event_log_shim::set_sd_handle_present(true);
+        const auto fence = storage_coordinator.begin_close();
+        assert(fence != 0);
+        assert(storage_coordinator.drain(fence, std::chrono::steady_clock::now()) ==
+               cyberdeck_sd_io::drain_result::drained);
+        event_log_shim::reset_sd_mount_calls();
+        {
+            std::lock_guard<std::mutex> lock(audit_mutex);
+            audit.clear();
+        }
+        assert(event_log_init() == ESP_OK);
+        event_log_write('E', "fenced-mounted", "retained while the SD is mounted");
+        const auto deadline = std::chrono::steady_clock::now() + 1s;
+        while (std::chrono::steady_clock::now() < deadline) {
+            recent_lines.clear();
+            event_log_latest(8, [](const char *line, void *) { recent_lines.emplace_back(line); }, nullptr);
+            if (!recent_lines.empty()) break;
+            std::this_thread::sleep_for(1ms);
+        }
+        assert(!recent_lines.empty());
+        assert(event_log_shim::sd_mount_calls() == 0);
+        {
+            std::lock_guard<std::mutex> lock(audit_mutex);
+            assert(std::find(audit.begin(), audit.end(), "projection-write") == audit.end());
+            assert(std::find(audit.begin(), audit.end(), "binary-write") == audit.end());
+            assert(std::find(audit.begin(), audit.end(), "binary-fsync") == audit.end());
+        }
+        std::puts("PASS: fenced event log leaves a mounted SD untouched");
+        std::fflush(stdout);
+        _exit(0);
+    }
+    if (scenario == "text-read-open") {
+        /* Normal control: while the logger is OPEN and the SD is not fenced,
+         * the serial/HTTP text projection must keep serving size and bytes. */
+        event_log_shim::set_sd_handle_present(true);
+        assert(event_log_init() == ESP_OK);
+        event_log_write('I', "text-read-open", "normal projection read");
+        const auto deadline = std::chrono::steady_clock::now() + 2s;
+        size_t size = 0;
+        while (std::chrono::steady_clock::now() < deadline) {
+            size = event_log_text_size();
+            if (size > 0) break;
+            std::this_thread::sleep_for(1ms);
+        }
+        assert(size > 0);
+        uint8_t buffer[256]{};
+        size_t count = 0;
+        assert(event_log_text_read(0, buffer, sizeof(buffer), &count) == ESP_OK);
+        assert(count > 0);
+        assert(std::string(reinterpret_cast<const char *>(buffer), count).find("text-read-open") != std::string::npos);
+        std::puts("PASS: open event log serves text size and read");
+        std::fflush(stdout);
+        _exit(0);
+    }
+    if (scenario == "text-read-fenced") {
+        /* F1: the log files exist and are readable in OFF, but with the SD fence
+         * active the text projection must fail closed instead of stat/open. */
+        event_log_shim::set_sd_handle_present(true);
+        assert(event_log_init() == ESP_OK);
+        event_log_write('I', "text-read-fenced", "projection exists before the fence");
+        const auto deadline = std::chrono::steady_clock::now() + 2s;
+        size_t size = 0;
+        while (std::chrono::steady_clock::now() < deadline) {
+            size = event_log_text_size();
+            if (size > 0) break;
+            std::this_thread::sleep_for(1ms);
+        }
+        assert(size > 0);
+        const auto fence = storage_coordinator.begin_close();
+        assert(fence != 0);
+        assert(storage_coordinator.drain(fence, std::chrono::steady_clock::now()) ==
+               cyberdeck_sd_io::drain_result::drained);
+        assert(event_log_text_size() == 0);
+        uint8_t buffer[64]{};
+        size_t count = 99;
+        assert(event_log_text_read(0, buffer, sizeof(buffer), &count) == ESP_ERR_INVALID_STATE);
+        assert(count == 0);
+        std::puts("PASS: fenced event log refuses text size and read");
+        std::fflush(stdout);
+        _exit(0);
+    }
+    if (scenario == "text-read-inflight-quiesce") {
+        /* F1: an in-flight text read keeps its operation lease, so quiesce must
+         * report timeout instead of CLOSED; after it finishes, quiesce closes the
+         * logger and the projection stays fail-closed. */
+        event_log_shim::set_sd_handle_present(true);
+        assert(event_log_init() == ESP_OK);
+        event_log_write('I', "text-inflight", "blocked projection read");
+        const auto deadline = std::chrono::steady_clock::now() + 2s;
+        while (std::chrono::steady_clock::now() < deadline && event_log_text_size() == 0)
+            std::this_thread::sleep_for(1ms);
+        assert(event_log_text_size() > 0);
+
+        {
+            std::lock_guard<std::mutex> lock(projection_read_mutex);
+            block_projection_read = true;
+            projection_read_entered = false;
+            release_projection_read = false;
+        }
+        esp_err_t read_result = ESP_FAIL;
+        size_t read_count = 0;
+        std::uint8_t read_buffer[64]{};
+        std::thread reader([&] { read_result = event_log_text_read(0, read_buffer, sizeof(read_buffer), &read_count); });
+        {
+            std::unique_lock<std::mutex> lock(projection_read_mutex);
+            assert(projection_read_cv.wait_for(lock, std::chrono::seconds(5), [] { return projection_read_entered; }));
+        }
+
+        esp_err_t premature = ESP_OK;
+        std::mutex quiesce_mutex;
+        std::condition_variable quiesce_cv;
+        bool quiesce_done = false;
+        std::thread closer([&] {
+            /* A generous deadline: the workers finish quickly, so only the
+             * reader lease can keep quiesce from publishing CLOSED. */
+            const auto result = event_log_quiesce(1000);
+            {
+                std::lock_guard<std::mutex> lock(quiesce_mutex);
+                premature = result;
+                quiesce_done = true;
+            }
+            quiesce_cv.notify_all();
+        });
+        for (int step = 0; step < 400; ++step) {
+            {
+                std::lock_guard<std::mutex> lock(quiesce_mutex);
+                if (quiesce_done)
+                    break;
+            }
+            event_log_shim::advance_ticks(pdMS_TO_TICKS(5));
+            std::this_thread::sleep_for(1ms);
+        }
+        {
+            std::unique_lock<std::mutex> lock(quiesce_mutex);
+            assert(quiesce_cv.wait_for(lock, std::chrono::seconds(10), [&] { return quiesce_done; }));
+        }
+        assert(premature == ESP_ERR_TIMEOUT);
+        closer.join();
+
+        {
+            std::lock_guard<std::mutex> lock(projection_read_mutex);
+            release_projection_read = true;
+            block_projection_read = false;
+        }
+        projection_read_cv.notify_all();
+        reader.join();
+        assert(read_result == ESP_OK);
+        assert(read_count > 0);
+
+        esp_err_t close_result = ESP_ERR_TIMEOUT;
+        const auto close_deadline = std::chrono::steady_clock::now() + 5s;
+        while (std::chrono::steady_clock::now() < close_deadline) {
+            close_result = event_log_quiesce(0);
+            if (close_result != ESP_ERR_TIMEOUT)
+                break;
+            event_log_shim::advance_ticks(pdMS_TO_TICKS(5));
+            std::this_thread::sleep_for(1ms);
+        }
+        assert(close_result == ESP_OK);
+        assert(event_log_text_size() == 0);
+        size_t count = 99;
+        std::uint8_t closed_buffer[16]{};
+        assert(event_log_text_read(0, closed_buffer, sizeof(closed_buffer), &count) == ESP_ERR_INVALID_STATE);
+        /* A closed logger refuses before touching the output length. */
+        assert(count == 99);
+        std::puts("PASS: in-flight text read drains before quiesce closes the log");
+        std::fflush(stdout);
+        _exit(0);
+    }
+    if (scenario == "text-read-fence-drain") {
+        /* F1 race: a text read admitted while the logger was OPEN is invisible to
+         * the SD coordinator drain, so the SD fence must not silently drop it:
+         * quiesce must wait for that lease before publishing CLOSED. */
+        event_log_shim::set_sd_handle_present(true);
+        assert(event_log_init() == ESP_OK);
+        event_log_write('I', "text-fence-drain", "blocked across the SD fence");
+        const auto warmup = std::chrono::steady_clock::now() + 2s;
+        while (std::chrono::steady_clock::now() < warmup && event_log_text_size() == 0)
+            std::this_thread::sleep_for(1ms);
+        assert(event_log_text_size() > 0);
+
+        {
+            std::lock_guard<std::mutex> lock(projection_read_mutex);
+            block_projection_read = true;
+            projection_read_entered = false;
+            release_projection_read = false;
+        }
+        esp_err_t read_result = ESP_FAIL;
+        size_t read_count = 0;
+        std::uint8_t read_buffer[64]{};
+        std::thread reader(
+            [&] { read_result = event_log_text_read(0, read_buffer, sizeof(read_buffer), &read_count); });
+        {
+            std::unique_lock<std::mutex> lock(projection_read_mutex);
+            assert(projection_read_cv.wait_for(lock, std::chrono::seconds(5), [] { return projection_read_entered; }));
+        }
+        const auto fence = storage_coordinator.begin_close();
+        assert(fence != 0);
+        assert(storage_coordinator.drain(fence, std::chrono::steady_clock::now()) ==
+               cyberdeck_sd_io::drain_result::drained);
+        assert(event_log_text_size() == 0);
+
+        esp_err_t premature = ESP_OK;
+        std::mutex quiesce_mutex;
+        std::condition_variable quiesce_cv;
+        bool quiesce_done = false;
+        std::thread closer([&] {
+            const auto result = event_log_quiesce(20);
+            {
+                std::lock_guard<std::mutex> lock(quiesce_mutex);
+                premature = result;
+                quiesce_done = true;
+            }
+            quiesce_cv.notify_all();
+        });
+        for (int step = 0; step < 200; ++step) {
+            {
+                std::lock_guard<std::mutex> lock(quiesce_mutex);
+                if (quiesce_done)
+                    break;
+            }
+            event_log_shim::advance_ticks(pdMS_TO_TICKS(5));
+            std::this_thread::sleep_for(1ms);
+        }
+        {
+            std::unique_lock<std::mutex> lock(quiesce_mutex);
+            assert(quiesce_cv.wait_for(lock, std::chrono::seconds(5), [&] { return quiesce_done; }));
+        }
+        assert(premature == ESP_ERR_TIMEOUT);
+        closer.join();
+
+        {
+            std::lock_guard<std::mutex> lock(projection_read_mutex);
+            release_projection_read = true;
+            block_projection_read = false;
+        }
+        projection_read_cv.notify_all();
+        reader.join();
+        assert(read_result == ESP_OK);
+        assert(read_count > 0);
+
+        esp_err_t close_result = ESP_ERR_TIMEOUT;
+        const auto close_deadline = std::chrono::steady_clock::now() + 5s;
+        while (std::chrono::steady_clock::now() < close_deadline) {
+            close_result = event_log_quiesce(0);
+            if (close_result != ESP_ERR_TIMEOUT)
+                break;
+            event_log_shim::advance_ticks(pdMS_TO_TICKS(5));
+            std::this_thread::sleep_for(1ms);
+        }
+        assert(close_result == ESP_OK);
+        assert(event_log_text_size() == 0);
+        size_t closed_count = 99;
+        std::uint8_t closed_buffer[16]{};
+        assert(event_log_text_read(0, closed_buffer, sizeof(closed_buffer), &closed_count) == ESP_ERR_INVALID_STATE);
+        assert(closed_count == 99);
+        std::puts("PASS: fenced in-flight text read drains before quiesce closes the log");
         std::fflush(stdout);
         _exit(0);
     }

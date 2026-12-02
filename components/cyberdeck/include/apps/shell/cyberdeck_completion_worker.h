@@ -45,5 +45,9 @@ bool enqueue(const cyberdeck_shell_completion::request &request, std::uint64_t t
 void teardown();
 /* Fence permanente do poweroff; timeout conserva recursos vivos. */
 bool quiesce(unsigned timeout_ms);
+/* Portal-only reversible pause; a timed-out stop retains the fence and can
+ * be retried. Resume requires a stopped worker and normal SD access. */
+bool pause_for_portal(unsigned timeout_ms);
+bool resume_after_portal();
 
 } // namespace cyberdeck_completion_worker

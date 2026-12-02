@@ -68,8 +68,10 @@ def main() -> int:
     # model-backed representation is appended to history; repainting is not a
     # second history append.
     assert sync.index("s_ble_transient_active = true") < sync.index("return;")
-    assert "if (!s_ble_transient_active) return;" in sync
-    assert "if (s_ble_transient_committed) return;" in sync
+    assert "if (!s_ble_transient_active) return;" in " ".join(sync.split()), \
+        "sync_ble_transient_block must return before committing an inactive list"
+    assert "if (s_ble_transient_committed) return;" in " ".join(sync.split()), \
+        "sync_ble_transient_block must commit the history append only once"
     assert sync.count("append_output(rendered.data(), rendered.size())") == 1
     assert "append_line(s_ble_model.devices().render())" not in process
 

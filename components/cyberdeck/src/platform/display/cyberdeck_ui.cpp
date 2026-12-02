@@ -1,21 +1,24 @@
 #include "platform/display/cyberdeck_ui.h"
-#include "platform/power/cyberdeck_poweroff.h"
+#include "apps/battery/cyberdeck_battery_console_app.h"
 #include "apps/bluetooth/cyberdeck_ble_background.h"
 #include "apps/bluetooth/cyberdeck_ble_state_machine.h"
 #include "apps/bluetooth/cyberdeck_ble_types.h"
-#include "apps/editor/cyberdeck_editor_app.h"
-#include "apps/battery/cyberdeck_battery_console_app.h"
 #include "apps/bluetooth/cyberdeck_bluetooth_console_app.h"
+#include "apps/editor/cyberdeck_editor_app.h"
 #include "apps/event_log/cyberdeck_event_log_console_app.h"
 #include "apps/image/cyberdeck_image_app.h"
 #include "apps/image/cyberdeck_image_list.h"
 #include "apps/music/cyberdeck_music_app.h"
 #include "apps/music/cyberdeck_music_manager.h"
 #include "apps/ota/cyberdeck_ota.h"
+#include "apps/portal/cyberdeck_portal_http.h"
+#include "apps/portal/cyberdeck_portal_input_fence.h"
+#include "apps/portal/cyberdeck_portal_input_fence_ui.h"
+#include "apps/portal/cyberdeck_portal_lifecycle.h"
+#include "apps/portal/cyberdeck_portal_app.h"
+#include "apps/portal/cyberdeck_portal_view_ui.h"
 #include "apps/runtime/cyberdeck_app_runtime.h"
 #include "apps/screen/cyberdeck_screen_console_app.h"
-#include "apps/ssh/cyberdeck_ssh_console_app.h"
-#include "apps/wifi/cyberdeck_wifi_console_app.h"
 #include "apps/shell/cyberdeck_cat_worker.h"
 #include "apps/shell/cyberdeck_completion_worker.h"
 #include "apps/shell/cyberdeck_edit_line.h"
@@ -26,43 +29,50 @@
 #include "apps/shell/cyberdeck_shell_utils.h"
 #include "apps/shell/cyberdeck_ssh_line_composer.h"
 #include "apps/shell/cyberdeck_terminal_filter.h"
+#include "apps/ssh/cyberdeck_ssh_console_app.h"
 #include "apps/system/cyberdeck_service_ports.h"
 #include "apps/wifi/cyberdeck_wifi_audit.h"
+#include "apps/wifi/cyberdeck_wifi_console_app.h"
 #include "apps/wifi/cyberdeck_wifi_menu.h"
+#include "apps/wifi/cyberdeck_wifi_state_machine.h"
 #include "apps/wifi/cyberdeck_wifi_survey.h"
 #include "apps/wifi/cyberdeck_wifi_survey_export_controller.h"
-#include "apps/wifi/cyberdeck_wifi_state_machine.h"
+#include "apps/wifi/cyberdeck_wifi_survey_export_lifecycle.h"
 #include "bsp/esp-bsp.h"
 #include "lvgl.h"
 #include "platform/display/cyberdeck_battery_view.h"
 #include "platform/display/cyberdeck_clock.h"
 #include "platform/display/cyberdeck_editor_view.h"
-#include "platform/display/cyberdeck_image_view.h"
-#include "platform/display/cyberdeck_music_view.h"
-#include "platform/display/cyberdeck_music_header_visibility.h"
-#include "platform/display/cyberdeck_music_command_input.h"
 #include "platform/display/cyberdeck_header_view.h"
+#include "platform/display/cyberdeck_image_view.h"
+#include "platform/display/cyberdeck_keyboard_token.h"
+#include "platform/display/cyberdeck_music_command_input.h"
+#include "platform/display/cyberdeck_music_header_visibility.h"
+#include "platform/display/cyberdeck_music_view.h"
 #include "platform/display/cyberdeck_screen_protection.h"
+#include "platform/display/cyberdeck_serial_click_injector.h"
 #include "platform/display/cyberdeck_terminal_scrollback.h"
 #include "platform/display/cyberdeck_terminal_view.h"
 #include "platform/display/cyberdeck_wifi_icon.h"
 #include "platform/display/cyberdeck_wifi_indicator.h"
 #include "platform/display/cyberdeck_window_manager_adapter.h"
-#include "platform/storage/cyberdeck_sd_io_coordinator.h"
 #include "platform/display/screen_off.h"
 #include "platform/input/cyberdeck_keyboard_dispatch.h"
+#include "platform/input/cyberdeck_keyboard_dispatch_physical.h"
 #include "platform/input/tab5_keyboard.h"
+#include "platform/power/cyberdeck_poweroff.h"
 #include "platform/sensors/battery_protection.h"
+#include "platform/storage/cyberdeck_sd_io_coordinator.h"
 
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
-#include "esp_timer.h"
 #include <algorithm>
 #include <atomic>
-#include <cerrno>
 #include <cctype>
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -116,6 +126,30 @@ lv_obj_t *s_ota_modal = nullptr;
 lv_obj_t *s_ota_title = nullptr;
 lv_obj_t *s_ota_confirm_buttons[2]{};
 bool s_ota_visible = false;
+lv_obj_t *s_portal_modal = nullptr;
+lv_obj_t *s_portal_title = nullptr;
+lv_obj_t *s_portal_address = nullptr;
+lv_obj_t *s_portal_code = nullptr;
+lv_obj_t *s_portal_close_button = nullptr;
+bool s_portal_visible = false;
+bool s_portal_closing = false;
+bool s_portal_failed = false;
+cyberdeck_portal::view_ui::request_close_fn s_portal_request_close = nullptr;
+
+void portal_request_close();
+
+/* Politica sticky compartilhada do fence de input do portal.  Inerte ate
+ * `arm()`; nenhum chamador arma nesta sub-slice (k_arm_allowed == false). */
+cyberdeck_portal::input_fence::policy s_portal_input_fence;
+
+bool portal_physical_confirmation_active() {
+    return s_ota_visible || s_portal_visible;
+}
+
+bool portal_input_allowed(cyberdeck_portal::input_fence::source origin) {
+    return s_portal_input_fence.admit(origin, portal_physical_confirmation_active()) ==
+           cyberdeck_portal::input_fence::decision::allow;
+}
 cyberdeck_terminal_scrollback::model s_scrollback;
 
 cyberdeck_terminal_filter s_ssh_output_filter;
@@ -145,6 +179,58 @@ cyberdeck_window_manager::view_context s_editor_view_context;
 bool s_cat_worker_ready = false;
 bool s_completion_worker_ready = false;
 bool s_ui_ready = false;
+
+/* A0 (NEG-CLICK-DEINIT-A0-01..15): flag STICKY de init falho.  Escrito e lido
+ * apenas no contexto do display (init/boot sob o display lock e callbacks
+ * LVGL/teclado/click), entao um bool simples basta e nada aqui espera ou aloca. */
+bool s_ui_init_failed = false;
+/* A0: admissao de clique/touch SINTETICO fechada de forma sticky pelo init
+ * falho.  Touch fisico real nao passa pelo injector e segue intacto. */
+bool s_ui_click_ingress_closed = false;
+
+/* PRES (A1): tri-state por recurso + `attempted` marcado ANTES do start/
+ * registro.  `unknown` = tentou e falhou (pode haver alocacao parcial); nunca
+ * `absent` por `*_ready=false`. */
+ui_resource_presence s_wifi_listener_presence = ui_resource_presence::absent;
+ui_resource_presence s_keyboard_presence = ui_resource_presence::absent;
+ui_resource_presence s_cat_presence = ui_resource_presence::absent;
+ui_resource_presence s_completion_presence = ui_resource_presence::absent;
+bool s_wifi_listener_attempted = false;
+bool s_keyboard_attempted = false;
+bool s_cat_attempted = false;
+bool s_completion_attempted = false;
+ui_resource_presence_snapshot s_failure_presence{};
+
+/* Ingresso de UI/click/keyboard: so aberto com init concluido e sem falha
+ * sticky.  Depois de uma falha A0, nenhum callback toca a UI parcial. */
+bool ui_ingress_open() {
+    return s_ui_ready && !s_ui_init_failed;
+}
+
+/* A0: falha de cyberdeck_ui_init SOB o display lock ja detido por app_main.
+ * NAO chama destroy_ui_resource_handles/stop/join/free, nao cria task e nao
+ * aguarda callback: apenas fecha os ingressos de forma sticky, preservando a
+ * UI parcial e os alvos ja criados.  O caller (app_main) desbloqueia UMA vez e
+ * retorna sem reset. */
+esp_err_t ui_init_failed(esp_err_t error) {
+    s_ui_init_failed = true;
+    s_ui_ready = false;
+    /* Snapshot congelado para o binding A1 futuro (somente leitura). */
+    s_failure_presence.wifi_listener = s_wifi_listener_presence;
+    s_failure_presence.keyboard_dispatcher = s_keyboard_presence;
+    s_failure_presence.cat_worker = s_cat_presence;
+    s_failure_presence.completion_worker = s_completion_presence;
+    s_failure_presence.wifi_listener_attempted = s_wifi_listener_attempted;
+    s_failure_presence.keyboard_dispatcher_attempted = s_keyboard_attempted;
+    s_failure_presence.cat_worker_attempted = s_cat_attempted;
+    s_failure_presence.completion_worker_attempted = s_completion_attempted;
+    /* Fecha o clique/touch SINTETICO de forma sticky e SEM espera: `arm(0)`
+     * publica o fence e retorna imediatamente (nunca aguarda callback).  O
+     * touch fisico real nao usa este caminho, entao o modal normal permanece. */
+    cyberdeck_display_click::close_admission_nowait();
+    s_ui_click_ingress_closed = true;
+    return error;
+}
 bool s_editor_search_mode = false;
 std::string s_editor_search;
 cyberdeck_shell_session::wifi_ui_state_t s_wifi_ui_state = cyberdeck_shell_session::wifi_ui_state_t::IDLE;
@@ -157,13 +243,21 @@ cyberdeck_wifi_audit::state s_wifi_audit_reported_state = cyberdeck_wifi_audit::
 cyberdeck_wifi_survey::session s_wifi_survey;
 std::atomic<bool> s_wifi_survey_export_busy{false};
 std::atomic<std::uint32_t> s_wifi_survey_export_failed_token{0};
-struct survey_export_result { std::uint32_t token{0}; bool ok{false}; char path[64]{}; };
+struct survey_export_result {
+    std::uint32_t token{0};
+    bool ok{false};
+    char path[64]{};
+};
 // These queues and the worker are process-lifetime resources: the worker owns
 // no LVGL/UI handles and may finish an accepted SD transaction across UI
 // deinit/reinit. Completion remains queued until the next UI pump.
 QueueHandle_t s_wifi_survey_export_queue = nullptr;
 QueueHandle_t s_wifi_survey_export_results = nullptr;
 TaskHandle_t s_wifi_survey_export_task = nullptr;
+/* Confirmacao de saida do worker, separada do estado terminal do token. */
+SemaphoreHandle_t s_wifi_survey_export_done = nullptr;
+/* Fence sticky do boot: um quiesce bem-sucedido impede recriar worker/filas. */
+std::atomic<bool> s_wifi_survey_export_stopped{false};
 cyberdeck_wifi_survey_export::controller &wifi_survey_export_controller();
 struct wifi_state_update {
     wifi_status_t status;
@@ -244,7 +338,9 @@ cyberdeck_ble_background::scheduler s_ble_background;
  * and pending Wi-Fi password target.  The host below borrows UI-owned output,
  * models, menus and async handles; every method runs on the LVGL task. */
 struct shell_session_host final : public cyberdeck_shell_session::host {
-    cyberdeck_poweroff::admission_result admit_poweroff() override { return cyberdeck_poweroff_request(); }
+    cyberdeck_poweroff::admission_result admit_poweroff() override {
+        return cyberdeck_poweroff_request();
+    }
     void append_output_line(const std::string &line) override;
     void write_output(const char *data, std::size_t length) override;
     void append_output_text(const std::string &text) override;
@@ -300,8 +396,7 @@ struct shell_session_host final : public cyberdeck_shell_session::host {
     void log_event(char level, const char *tag, const char *message) override;
     std::string recent_events(std::size_t count) override;
     bool cat_enqueue(const char *cwd, const char *line) override;
-    bool completion_scan_async(const cyberdeck_shell_completion::request &request,
-                               std::uint64_t token) override;
+    bool completion_scan_async(const cyberdeck_shell_completion::request &request, std::uint64_t token) override;
     cyberdeck_local_shell &local_shell() override;
     cyberdeck_apps::runtime &app_runtime() override;
 };
@@ -348,13 +443,15 @@ void sync_ble_transient_block() {
         s_ble_transient_active = true;
         return;
     }
-    if (!s_ble_transient_active) return;
+    if (!s_ble_transient_active)
+        return;
 
     /* Keep the interactive list out of terminal history while it owns the
      * navigation keys. Commit its last model-backed rendering once ownership
      * ends, so later repaints cannot duplicate it. */
     s_ble_transient_active = false;
-    if (s_ble_transient_committed) return;
+    if (s_ble_transient_committed)
+        return;
     s_ble_transient_committed = true;
     const std::string rendered = s_ble_model.devices().render();
     if (!rendered.empty())
@@ -486,6 +583,8 @@ void on_ble_event(const ble_mgr_event_t *event, void *) {
 }
 
 void process_ble_events(lv_timer_t *) {
+    if (!ui_ingress_open())
+        return;
     if (s_ble_observer == nullptr) {
         s_ble_observer = cyberdeck_apps::service_ports::ble_register_observer(on_ble_event, nullptr);
     }
@@ -590,7 +689,22 @@ void process_ble_events(lv_timer_t *) {
 bool cancel_wifi_survey_scan(bool wait_for_callback = false);
 void drain_wifi_survey_scan_results();
 
-void destroy_ui_resource_handles() {
+void on_wifi_state(const wifi_status_t *status, bool enabled, void *context);
+
+bool destroy_ui_resource_handles() {
+    if (s_portal_visible)
+        return false;
+    /* W: FAIL-CLOSED ANTES de qualquer teardown/delecao.  Se o listener Wi-Fi
+     * nao puder ser removido com ACK, a UI inteira fica intacta e o caller
+     * recebe false (nada de destruicao parcial).  Sem espera: timeout 0 porque
+     * o init roda sob o display lock. */
+    const esp_err_t wifi_listener_removed =
+        cyberdeck_apps::service_ports::wifi_remove_state_callback_bounded(on_wifi_state, nullptr, 0);
+    if (wifi_listener_removed != ESP_OK) {
+        ESP_LOGW("cyberdeck_ui", "wifi state listener nao removido (%s); cleanup abortado sem destruir UI",
+                 esp_err_to_name(wifi_listener_removed));
+        return false;
+    }
     /* Quiesce producers before deleting their LVGL callback targets. */
     s_keyboard_dispatch.stop();
     cyberdeck_cat_worker_teardown();
@@ -598,7 +712,6 @@ void destroy_ui_resource_handles() {
     s_wifi_survey.clear();
     wifi_survey_export_controller().cancel_confirmation();
     const bool survey_scan_quiet = cancel_wifi_survey_scan(true);
-    cyberdeck_apps::service_ports::wifi_set_state_callback(nullptr, nullptr);
     if (s_clock_timer != nullptr) {
         lv_timer_del(s_clock_timer);
         s_clock_timer = nullptr;
@@ -652,6 +765,8 @@ void destroy_ui_resource_handles() {
     s_ota_confirm_buttons[0] = nullptr;
     s_ota_confirm_buttons[1] = nullptr;
     s_ota_visible = false;
+    if (s_portal_code != nullptr)
+        lv_label_set_text(s_portal_code, ""); /* the six-character code never lingers */
     s_terminal_view.deinit();
     /* A deinit during BLE authentication must not leave the passkey resident.
      * Detaching also drops the console the shell application owns. */
@@ -730,6 +845,7 @@ void destroy_ui_resource_handles() {
         s_wifi_state_queue = nullptr;
     }
     s_ui_ready = false;
+    return true;
 }
 
 void hidden(lv_obj_t *obj, bool value);
@@ -737,13 +853,20 @@ void local_key(uint32_t key);
 void music_indicator_action(void *context);
 
 void on_completion_result(cyberdeck_completion_worker::result &completed, void *) {
+    /* A0: init falho fecha o ingresso; o resultado continua pertencendo ao
+     * worker (nao liberamos nada aqui). */
+    if (!ui_ingress_open())
+        return;
     /* Callback entregue no contexto LVGL; a sessao valida token e linha. */
-    s_shell_app.apply_completion_result(completed.token, completed.items, completed.count,
-                                        completed.truncated);
+    s_shell_app.apply_completion_result(completed.token, completed.items, completed.count, completed.truncated);
     render_terminal();
 }
 
 void on_cat_result(const char *output, size_t output_length, bool accepted, void *) {
+    /* A0: init falho fecha o ingresso antes de qualquer deref de UI; o buffer
+     * `output` continua sendo do worker (nenhum free aqui). */
+    if (!ui_ingress_open())
+        return;
     auto sanitize_for_lvgl = [](const char *input, size_t input_length) {
         std::string clean;
         if (input == nullptr)
@@ -797,7 +920,13 @@ void on_cat_result(const char *output, size_t output_length, bool accepted, void
     render_terminal();
 }
 
-void on_keyboard_event(const char *text, size_t length, uint8_t modifier, uint32_t special_key, void *) {
+void on_keyboard_event(const char *text, size_t length, uint8_t modifier, uint32_t special_key,
+                       cyberdeck_keyboard_dispatch::event_origin origin, void *) {
+    if (!ui_ingress_open())
+        return;
+    /* A origem e por evento e chega pelo dispatcher; o fence de input (que vai
+     * consumir isto) pertence a uma fatia posterior. */
+    (void)origin;
     /* lv_async_call invokes this on the LVGL task.  In particular, do not
      * acquire bsp_display_lock here: this callback is already in that
      * context, and some of the paths below can synchronously render. */
@@ -805,9 +934,25 @@ void on_keyboard_event(const char *text, size_t length, uint8_t modifier, uint32
         screen_off_turn_on();
         return;
     }
+    /* Fence de input: remote sempre negado quando armado; physical so passa
+     * para a confirmacao fisica (modal OTA/portal).  Late callback que estava
+     * agendado antes do fence tambem e rechecado aqui, pela origem do evento. */
+    const auto fence_source = origin == cyberdeck_keyboard_dispatch::event_origin::physical
+                                  ? cyberdeck_portal::input_fence::source::physical
+                                  : cyberdeck_portal::input_fence::source::remote;
+    if (!portal_input_allowed(fence_source))
+        return;
+    if (s_portal_visible) {
+        if (origin == cyberdeck_keyboard_dispatch::event_origin::physical &&
+            (special_key == LV_KEY_ENTER || special_key == LV_KEY_ESC))
+            portal_request_close();
+        return;
+    }
     if (s_ota_visible) {
-        if (special_key == LV_KEY_ENTER) (void)cyberdeck_ota::decide(true);
-        else if (special_key == LV_KEY_ESC) (void)cyberdeck_ota::decide(false);
+        if (special_key == LV_KEY_ENTER)
+            (void)cyberdeck_ota::decide(true);
+        else if (special_key == LV_KEY_ESC)
+            (void)cyberdeck_ota::decide(false);
         return;
     }
     lv_display_trigger_activity(lv_disp_get_default());
@@ -917,7 +1062,7 @@ void on_keyboard_event(const char *text, size_t length, uint8_t modifier, uint32
         }
         if (text != nullptr && length == 1 && (text[0] == '+' || text[0] == '-')) {
             (void)s_music_manager.handle(text[0] == '+' ? cyberdeck_music_manager::key::volume_up
-                                                         : cyberdeck_music_manager::key::volume_down);
+                                                        : cyberdeck_music_manager::key::volume_down);
         } else if (text != nullptr && length == 1 && (text[0] == 'p' || text[0] == 'P')) {
             (void)s_music_manager.handle(cyberdeck_music_manager::key::play_selected);
         } else if (text != nullptr && length > 0) {
@@ -1014,8 +1159,7 @@ void refresh_ble_status() {
 }
 
 bool music_view_opening() {
-    if (s_music_ui_active ||
-        cyberdeck_apps::global_runtime().active_foreground() != "cyberdeck.music")
+    if (s_music_ui_active || cyberdeck_apps::global_runtime().active_foreground() != "cyberdeck.music")
         return false;
     if (!s_music_manager.active())
         (void)s_music_manager.open();
@@ -1041,17 +1185,20 @@ void refresh_battery_status() {
 }
 
 void process_battery_protection(lv_timer_t *) {
+    if (!ui_ingress_open())
+        return;
     refresh_battery_status();
 }
 
 void process_music_status(lv_timer_t *) {
+    if (!ui_ingress_open())
+        return;
     auto &music = cyberdeck_music::global_application();
     const bool music_is_foreground = cyberdeck_apps::global_runtime().active_foreground() == "cyberdeck.music";
     cyberdeck_music::snapshot playback{};
     const bool has_playback_snapshot = music.player_snapshot(playback);
     s_header_view.update_music(cyberdeck_music_header_visibility::should_show(
-        music_is_foreground,
-        has_playback_snapshot ? playback.state : cyberdeck_music::playback_state::stopped));
+        music_is_foreground, has_playback_snapshot ? playback.state : cyberdeck_music::playback_state::stopped));
     if (s_music_ui_active && !music_is_foreground) {
         (void)s_keyboard_dispatch.invalidate_pending();
         s_music_ui_active = false;
@@ -1188,6 +1335,8 @@ void abandon_image_view(const char *message) {
 }
 
 void process_image_status(lv_timer_t *) {
+    if (!ui_ingress_open())
+        return;
     auto &app = cyberdeck_image::global_application();
     cyberdeck_image::published_image delivered{};
     if (app.take_published(delivered)) {
@@ -1201,8 +1350,8 @@ void process_image_status(lv_timer_t *) {
             abandon_image_view("image: display unavailable\n");
             return;
         }
-        s_image_chrome = cyberdeck_image::chrome_after_publish(delivered.name.data(), delivered.index,
-                                                               delivered.count, delivered.truncated);
+        s_image_chrome = cyberdeck_image::chrome_after_publish(delivered.name.data(), delivered.index, delivered.count,
+                                                               delivered.truncated);
         s_image_view.apply_chrome(s_image_chrome);
     }
     cyberdeck_image::viewer_chrome recovered{};
@@ -1241,6 +1390,8 @@ void process_image_status(lv_timer_t *) {
 }
 
 void update_clock(lv_timer_t *) {
+    if (!ui_ingress_open())
+        return;
     std::string text;
     const time_t now = time(nullptr);
     /* An unset RTC commonly reports an early Unix epoch.  Do not expose that
@@ -1266,6 +1417,8 @@ void update_clock(lv_timer_t *) {
 }
 
 void process_wifi_state(lv_timer_t *) {
+    if (!ui_ingress_open())
+        return;
     /* Listener callbacks (including the HTTP screenshot server) are dispatched
      * only here, in the display task; Wi-Fi event tasks handle snapshots only. */
     cyberdeck_apps::service_ports::wifi_process_state_callbacks();
@@ -1313,6 +1466,8 @@ void process_wifi_state(lv_timer_t *) {
 }
 
 void process_wifi_scan(lv_timer_t *) {
+    if (!ui_ingress_open())
+        return;
     if (s_wifi_scan_queue == nullptr)
         return;
 
@@ -1348,20 +1503,20 @@ void process_wifi_scan(lv_timer_t *) {
     delete result;
 }
 
-void on_wifi_survey_scan_done(const wifi_ap_record_t *aps, int count, void *ctx)
-{
+void on_wifi_survey_scan_done(const wifi_ap_record_t *aps, int count, void *ctx) {
     auto *scan = static_cast<wifi_survey_scan_context *>(ctx);
-    if (scan == nullptr) return;
+    if (scan == nullptr)
+        return;
     s_wifi_survey_active_callback_sequence.store(scan->callback_sequence, std::memory_order_release);
     wifi_survey_scan_result *result = new (std::nothrow) wifi_survey_scan_result{};
     if (result != nullptr) {
         result->request = scan->request;
-        const int bounded = aps == nullptr || count <= 0 ? 0 :
-            (count > WIFI_SCAN_MAX_APS ? WIFI_SCAN_MAX_APS : count);
+        const int bounded = aps == nullptr || count <= 0 ? 0 : (count > WIFI_SCAN_MAX_APS ? WIFI_SCAN_MAX_APS : count);
         for (int i = 0; i < bounded; ++i) {
             auto &item = result->items[result->count++];
             std::size_t ssid_size = 0;
-            while (ssid_size < sizeof(aps[i].ssid) && aps[i].ssid[ssid_size] != '\0') ++ssid_size;
+            while (ssid_size < sizeof(aps[i].ssid) && aps[i].ssid[ssid_size] != '\0')
+                ++ssid_size;
             item.ssid_known = ssid_size != 0;
             for (std::size_t j = 0; j < ssid_size && j + 1 < sizeof(item.ssid); ++j) {
                 const unsigned char byte = aps[i].ssid[j];
@@ -1376,42 +1531,46 @@ void on_wifi_survey_scan_done(const wifi_ap_record_t *aps, int count, void *ctx)
             item.security = static_cast<std::uint8_t>(aps[i].authmode);
             item.rssi = aps[i].rssi;
         }
-        if (s_wifi_survey_scan_queue == nullptr ||
-            xQueueSend(s_wifi_survey_scan_queue, &result, 0) != pdTRUE) {
+        if (s_wifi_survey_scan_queue == nullptr || xQueueSend(s_wifi_survey_scan_queue, &result, 0) != pdTRUE) {
             delete result;
         }
     }
     const std::uint64_t completed_sequence = scan->callback_sequence;
     if (s_wifi_survey_context_mutex != nullptr &&
         xSemaphoreTake(s_wifi_survey_context_mutex, portMAX_DELAY) == pdTRUE) {
-        if (s_wifi_survey_scan_context == scan) s_wifi_survey_scan_context = nullptr;
+        if (s_wifi_survey_scan_context == scan)
+            s_wifi_survey_scan_context = nullptr;
         xSemaphoreGive(s_wifi_survey_context_mutex);
     }
     delete scan;
     s_wifi_survey_completed_callback_sequence.store(completed_sequence, std::memory_order_release);
-    if (s_wifi_survey_callback_done != nullptr) (void)xSemaphoreGive(s_wifi_survey_callback_done);
+    if (s_wifi_survey_callback_done != nullptr)
+        (void)xSemaphoreGive(s_wifi_survey_callback_done);
     s_wifi_survey_active_callback_sequence.store(0, std::memory_order_release);
 }
 
-bool wait_wifi_survey_callback(std::uint64_t sequence)
-{
-    if (sequence == 0) return true;
-    if (s_wifi_survey_callback_done == nullptr) return false;
+bool wait_wifi_survey_callback(std::uint64_t sequence) {
+    if (sequence == 0)
+        return true;
+    if (s_wifi_survey_callback_done == nullptr)
+        return false;
     const TickType_t started = xTaskGetTickCount();
     const TickType_t budget = pdMS_TO_TICKS(1000);
     for (;;) {
         const TickType_t elapsed = xTaskGetTickCount() - started;
-        if (elapsed >= budget) return false;
+        if (elapsed >= budget)
+            return false;
         const TickType_t remaining = budget - elapsed;
-        if (xSemaphoreTake(s_wifi_survey_callback_done, remaining) != pdTRUE) return false;
+        if (xSemaphoreTake(s_wifi_survey_callback_done, remaining) != pdTRUE)
+            return false;
         if (s_wifi_survey_completed_callback_sequence.load(std::memory_order_acquire) == sequence)
             return true;
     }
 }
 
-void drain_wifi_survey_scan_results()
-{
-    if (s_wifi_survey_scan_queue == nullptr) return;
+void drain_wifi_survey_scan_results() {
+    if (s_wifi_survey_scan_queue == nullptr)
+        return;
     wifi_survey_scan_result *result = nullptr;
     while (xQueueReceive(s_wifi_survey_scan_queue, &result, 0) == pdTRUE) {
         delete result;
@@ -1419,41 +1578,40 @@ void drain_wifi_survey_scan_results()
     }
 }
 
-bool cancel_wifi_survey_scan(bool wait_for_callback)
-{
+bool cancel_wifi_survey_scan(bool wait_for_callback) {
     wifi_survey_scan_context *scan = nullptr;
     std::uint64_t sequence = 0;
     if (s_wifi_survey_context_mutex != nullptr &&
         xSemaphoreTake(s_wifi_survey_context_mutex, pdMS_TO_TICKS(1000)) == pdTRUE) {
         scan = s_wifi_survey_scan_context;
-        if (scan != nullptr) sequence = scan->callback_sequence;
+        if (scan != nullptr)
+            sequence = scan->callback_sequence;
         xSemaphoreGive(s_wifi_survey_context_mutex);
     } else if (s_wifi_survey_context_mutex != nullptr) {
         return false;
     }
 
     if (scan == nullptr) {
-        const std::uint64_t active_sequence =
-            s_wifi_survey_active_callback_sequence.load(std::memory_order_acquire);
-        return active_sequence == 0 ||
-               (wait_for_callback && wait_wifi_survey_callback(active_sequence));
+        const std::uint64_t active_sequence = s_wifi_survey_active_callback_sequence.load(std::memory_order_acquire);
+        return active_sequence == 0 || (wait_for_callback && wait_wifi_survey_callback(active_sequence));
     }
 
     const bool callback_owned = cyberdeck_apps::service_ports::wifi_cancel_scan(on_wifi_survey_scan_done, scan);
     bool caller_owns = false;
-    if (xSemaphoreTake(s_wifi_survey_context_mutex, pdMS_TO_TICKS(1000)) != pdTRUE) return false;
+    if (xSemaphoreTake(s_wifi_survey_context_mutex, pdMS_TO_TICKS(1000)) != pdTRUE)
+        return false;
     if (s_wifi_survey_scan_context == scan && !callback_owned) {
         s_wifi_survey_scan_context = nullptr;
         caller_owns = true;
     }
     xSemaphoreGive(s_wifi_survey_context_mutex);
-    if (caller_owns) delete scan;
-    if (callback_owned) return wait_for_callback && wait_wifi_survey_callback(sequence);
+    if (caller_owns)
+        delete scan;
+    if (callback_owned)
+        return wait_for_callback && wait_wifi_survey_callback(sequence);
 
-    const std::uint64_t active_sequence =
-        s_wifi_survey_active_callback_sequence.load(std::memory_order_acquire);
-    return active_sequence == 0 ||
-           (wait_for_callback && wait_wifi_survey_callback(active_sequence));
+    const std::uint64_t active_sequence = s_wifi_survey_active_callback_sequence.load(std::memory_order_acquire);
+    return active_sequence == 0 || (wait_for_callback && wait_wifi_survey_callback(active_sequence));
 }
 
 struct survey_export_job {
@@ -1463,32 +1621,61 @@ struct survey_export_job {
     SemaphoreHandle_t start_gate{nullptr};
 };
 
-void wipe_string(std::string &value)
-{
+void wipe_string(std::string &value) {
     volatile char *bytes = value.empty() ? nullptr : value.data();
-    for (std::size_t i = 0; i < value.size(); ++i) bytes[i] = '\0';
+    for (std::size_t i = 0; i < value.size(); ++i)
+        bytes[i] = '\0';
     value.clear();
 }
 
+cyberdeck_wifi_survey_export::lifecycle &wifi_survey_export_lifecycle();
+
 struct string_wiper {
     std::string &value;
-    ~string_wiper() { wipe_string(value); }
+    ~string_wiper() {
+        wipe_string(value);
+    }
 };
 
 class survey_export_queue_port final : public cyberdeck_wifi_survey_export::port {
-public:
+  public:
     std::string path;
     std::string payload;
     survey_export_job *gated_job{nullptr};
 
+    /* Admissao e commit passam pelo dominio unico do lifecycle: o fence, a
+     * capacidade e o enqueue/start_gate nunca intercalam com o quiesce. */
     cyberdeck_wifi_survey_export::admission_result admit(std::uint32_t token, bool masked) override {
-        if (s_wifi_survey_export_queue == nullptr || s_wifi_survey_export_results == nullptr ||
-            s_wifi_survey_export_task == nullptr) return cyberdeck_wifi_survey_export::admission_result::unavailable;
-        if (uxQueueMessagesWaiting(s_wifi_survey_export_queue) != 0 ||
-            s_wifi_survey_export_busy.load(std::memory_order_acquire))
+        (void)masked;
+        switch (wifi_survey_export_lifecycle().admit(token)) {
+        case cyberdeck_wifi_survey_export::admission::accepted:
+            s_wifi_survey_export_busy.store(true, std::memory_order_release);
+            return cyberdeck_wifi_survey_export::admission_result::accepted;
+        case cyberdeck_wifi_survey_export::admission::denied:
+            /* Fence ativo: negado sem enfileirar, sem marcar busy e sem job. */
+            return cyberdeck_wifi_survey_export::admission_result::unavailable;
+        case cyberdeck_wifi_survey_export::admission::full:
             return cyberdeck_wifi_survey_export::admission_result::full;
+        case cyberdeck_wifi_survey_export::admission::unavailable:
+        default:
+            return cyberdeck_wifi_survey_export::admission_result::unavailable;
+        }
+    }
+
+    bool commit(std::uint32_t token) override {
+        return wifi_survey_export_lifecycle().commit(token);
+    }
+
+    /* Enqueue/start_gate: side effects do lifecycle, chamados sob o mutex dele. */
+    bool enqueue(std::uint32_t token) {
+        if (s_wifi_survey_export_queue == nullptr || s_wifi_survey_export_results == nullptr ||
+            s_wifi_survey_export_task == nullptr)
+            return false;
+        if (uxQueueMessagesWaiting(s_wifi_survey_export_queue) != 0)
+            return false;
         auto *job = new (std::nothrow) survey_export_job{};
-        if (job == nullptr) return cyberdeck_wifi_survey_export::admission_result::unavailable;
+        if (job == nullptr)
+            return false;
         job->token = token;
         std::snprintf(job->path, sizeof(job->path), "%s", path.c_str());
         job->payload = std::move(payload);
@@ -1497,31 +1684,30 @@ public:
             wipe_string(job->payload);
             std::fill(std::begin(job->path), std::end(job->path), '\0');
             delete job;
-            return cyberdeck_wifi_survey_export::admission_result::unavailable;
+            return false;
         }
         if (xQueueSend(s_wifi_survey_export_queue, &job, 0) != pdTRUE) {
             vSemaphoreDelete(job->start_gate);
             wipe_string(job->payload);
             std::fill(std::begin(job->path), std::end(job->path), '\0');
             delete job;
-            return cyberdeck_wifi_survey_export::admission_result::full;
+            return false;
         }
-        s_wifi_survey_export_busy.store(true, std::memory_order_release);
         gated_job = job;
-        (void)masked;
-        return cyberdeck_wifi_survey_export::admission_result::accepted;
+        return true;
     }
 
-    void commit(std::uint32_t token) override {
-        if (gated_job == nullptr || gated_job->token != token) return;
-        survey_export_job *committed_job = gated_job;
+    bool give_gate(std::uint32_t token, bool cancelled) {
+        if (gated_job == nullptr || gated_job->token != token)
+            return false;
+        survey_export_job *job = gated_job;
         gated_job = nullptr;
-        ESP_LOGI("cyberdeck_ui", "wifi survey export accepted");
-        (void)xSemaphoreGive(committed_job->start_gate);
+        ESP_LOGI("cyberdeck_ui", "%s", cancelled ? "wifi survey export cancelled" : "wifi survey export accepted");
+        (void)xSemaphoreGive(job->start_gate);
+        return true;
     }
 
-    void clear_staged()
-    {
+    void clear_staged() {
         wipe_string(path);
         wipe_string(payload);
         gated_job = nullptr;
@@ -1530,57 +1716,135 @@ public:
 
 survey_export_queue_port s_wifi_survey_export_port;
 
-cyberdeck_wifi_survey_export::controller &wifi_survey_export_controller()
-{
+bool survey_export_lifecycle_enqueue(void *, std::uint32_t token) {
+    return s_wifi_survey_export_port.enqueue(token);
+}
+
+bool survey_export_lifecycle_commit_gate(void *, std::uint32_t token) {
+    return s_wifi_survey_export_port.give_gate(token, false);
+}
+
+bool survey_export_lifecycle_cancel_gate(void *, std::uint32_t token) {
+    return s_wifi_survey_export_port.give_gate(token, true);
+}
+
+void survey_export_lifecycle_wake(void *) {
+    if (s_wifi_survey_export_queue == nullptr)
+        return;
+    survey_export_job *sentinel = nullptr;
+    (void)xQueueSend(s_wifi_survey_export_queue, &sentinel, 0);
+}
+
+bool survey_export_lifecycle_wait_exit(void *, std::uint64_t remaining_ms) {
+    if (s_wifi_survey_export_done == nullptr)
+        return false;
+    const std::uint64_t ticks64 = (remaining_ms * configTICK_RATE_HZ + 999) / 1000;
+    const TickType_t ticks = ticks64 > static_cast<std::uint64_t>(portMAX_DELAY - 1)
+                                 ? static_cast<TickType_t>(portMAX_DELAY - 1)
+                                 : static_cast<TickType_t>(ticks64);
+    if (xSemaphoreTake(s_wifi_survey_export_done, ticks) != pdTRUE)
+        return false;
+    s_wifi_survey_export_busy.store(false, std::memory_order_release);
+    s_wifi_survey_export_stopped.store(true, std::memory_order_release);
+    return true;
+}
+
+std::uint64_t survey_export_lifecycle_now_ms(void *) {
+    return static_cast<std::uint64_t>(esp_timer_get_time()) / 1000ULL;
+}
+
+cyberdeck_wifi_survey_export::lifecycle &wifi_survey_export_lifecycle() {
+    static cyberdeck_wifi_survey_export::lifecycle instance(cyberdeck_wifi_survey_export::lifecycle_ops{
+        .context = nullptr,
+        .enqueue = survey_export_lifecycle_enqueue,
+        .commit_gate = survey_export_lifecycle_commit_gate,
+        .cancel_gate = survey_export_lifecycle_cancel_gate,
+        .wake_worker = survey_export_lifecycle_wake,
+        .wait_worker_exit = survey_export_lifecycle_wait_exit,
+        .now_ms = survey_export_lifecycle_now_ms,
+    });
+    return instance;
+}
+
+cyberdeck_wifi_survey_export::controller &wifi_survey_export_controller() {
     static cyberdeck_wifi_survey_export::controller instance(s_wifi_survey_export_port);
     return instance;
 }
 
-void wifi_survey_export_worker(void *argument)
-{
+void wifi_survey_export_worker(void *argument) {
     (void)argument;
+    auto &lifecycle = wifi_survey_export_lifecycle();
     survey_export_job *job = nullptr;
     for (;;) {
-        if (xQueueReceive(s_wifi_survey_export_queue, &job, portMAX_DELAY) != pdTRUE || job == nullptr) continue;
-        std::unique_ptr<survey_export_job> owned_job(job);
-        if (xSemaphoreTake(owned_job->start_gate, portMAX_DELAY) != pdTRUE) {
-            vSemaphoreDelete(owned_job->start_gate);
-            owned_job->start_gate = nullptr;
-            wipe_string(owned_job->payload);
-            std::fill(std::begin(owned_job->path), std::end(owned_job->path), '\0');
-            s_wifi_survey_export_failed_token.store(owned_job->token, std::memory_order_release);
+        if (xQueueReceive(s_wifi_survey_export_queue, &job, pdMS_TO_TICKS(20)) != pdTRUE) {
+            job = nullptr;
+            if (lifecycle.stop_requested())
+                break;
             continue;
         }
-        vSemaphoreDelete(owned_job->start_gate);
-        owned_job->start_gate = nullptr;
+        if (job == nullptr) {
+            /* Sentinela de wake do quiesce: sem job, sem I/O. */
+            if (lifecycle.stop_requested())
+                break;
+            continue;
+        }
+        std::unique_ptr<survey_export_job> owned_job(job);
+        if (owned_job->start_gate != nullptr) {
+            (void)xSemaphoreTake(owned_job->start_gate, portMAX_DELAY);
+            vSemaphoreDelete(owned_job->start_gate);
+            owned_job->start_gate = nullptr;
+        }
+        const auto token = static_cast<std::uint32_t>(owned_job->token);
+        if (lifecycle.take_cancelled(token)) {
+            /* Job gated cancelado pelo fence/quiesce: nenhum persist, nenhum
+             * lease SD e nenhum arquivo; o token ja esta terminal cancelled. */
+            wipe_string(owned_job->payload);
+            std::fill(std::begin(owned_job->path), std::end(owned_job->path), '\0');
+            if (lifecycle.stop_requested())
+                break;
+            continue;
+        }
         survey_export_result result{};
-        result.token = static_cast<std::uint32_t>(owned_job->token);
+        result.token = token;
         ESP_LOGI("cyberdeck_ui", "wifi survey export worker: stage=started");
         errno = 0;
-        result.ok = cyberdeck_wifi_audit::persist_document(
-            owned_job->path, owned_job->token, owned_job->payload,
-            cyberdeck_wifi_audit_persistence::destination_policy::survey);
+        result.ok =
+            cyberdeck_wifi_audit::persist_document(owned_job->path, owned_job->token, owned_job->payload,
+                                                   cyberdeck_wifi_audit_persistence::destination_policy::survey);
         const int persistence_errno = errno;
         if (result.ok) {
             std::snprintf(result.path, sizeof(result.path), "%s", owned_job->path);
             ESP_LOGI("cyberdeck_ui", "wifi survey export worker: stage=completed outcome=published");
         } else {
-            ESP_LOGW("cyberdeck_ui",
-                     "wifi survey export worker: stage=persist_document outcome=failed errno=%d",
+            ESP_LOGW("cyberdeck_ui", "wifi survey export worker: stage=persist_document outcome=failed errno=%d",
                      persistence_errno);
         }
+        /* I/O ACK independente do pump: sucesso duravel vira terminal aqui. */
+        lifecycle.persisted(token, result.ok);
         wipe_string(owned_job->payload);
         std::fill(std::begin(owned_job->path), std::end(owned_job->path), '\0');
         if (xQueueSend(s_wifi_survey_export_results, &result, 0) != pdTRUE) {
-            ESP_LOGE("cyberdeck_ui", "wifi survey export worker: stage=result_queue outcome=unavailable");
-            s_wifi_survey_export_failed_token.store(owned_job->token, std::memory_order_release);
+            /* Fila de UI cheia nunca converte sucesso duravel em failed. */
+            if (result.ok) {
+                ESP_LOGW("cyberdeck_ui",
+                         "wifi survey export worker: stage=result_queue outcome=unavailable published=durable");
+            } else {
+                ESP_LOGE("cyberdeck_ui", "wifi survey export worker: stage=result_queue outcome=unavailable");
+                s_wifi_survey_export_failed_token.store(owned_job->token, std::memory_order_release);
+            }
             std::fill(std::begin(result.path), std::end(result.path), '\0');
         }
+        if (lifecycle.stop_requested())
+            break;
     }
+    if (s_wifi_survey_export_done != nullptr)
+        (void)xSemaphoreGive(s_wifi_survey_export_done);
+    vTaskDelete(nullptr);
 }
 
-void process_wifi_survey(lv_timer_t *)
-{
+void process_wifi_survey(lv_timer_t *) {
+    if (!ui_ingress_open())
+        return;
     survey_export_result export_result{};
     if (s_wifi_survey_export_results != nullptr &&
         xQueueReceive(s_wifi_survey_export_results, &export_result, 0) == pdTRUE) {
@@ -1595,19 +1859,19 @@ void process_wifi_survey(lv_timer_t *)
                 append_line("wifi survey export failed\n");
             }
         }
-        s_wifi_survey_export_busy.store(false, std::memory_order_release);
+        s_wifi_survey_export_busy.store(wifi_survey_export_lifecycle().busy(), std::memory_order_release);
         std::fill(std::begin(export_result.path), std::end(export_result.path), '\0');
         render_terminal();
     }
 
     const std::uint32_t failed_token = s_wifi_survey_export_failed_token.exchange(0, std::memory_order_acq_rel);
-    if (failed_token != 0 &&
-        wifi_survey_export_controller().fail_admitted(failed_token) ==
-            cyberdeck_wifi_survey_export::completion_result::failed) {
+    if (failed_token != 0 && wifi_survey_export_controller().fail_admitted(failed_token) ==
+                                 cyberdeck_wifi_survey_export::completion_result::failed) {
         append_line("wifi survey export failed\n");
         render_terminal();
     }
-    if (failed_token != 0) s_wifi_survey_export_busy.store(false, std::memory_order_release);
+    if (failed_token != 0)
+        s_wifi_survey_export_busy.store(wifi_survey_export_lifecycle().busy(), std::memory_order_release);
 
     if (s_wifi_survey_scan_queue != nullptr) {
         wifi_survey_scan_result *result = nullptr;
@@ -1626,15 +1890,18 @@ void process_wifi_survey(lv_timer_t *)
         append_line(s_wifi_survey.render());
         render_terminal();
     }
-    if (!s_wifi_survey.active()) return;
+    if (!s_wifi_survey.active())
+        return;
 
     const auto request = s_wifi_survey.due_scan(now_ms);
-    if (request.session_token == 0) return;
+    if (request.session_token == 0)
+        return;
     std::uint64_t callback_sequence = ++s_wifi_survey_next_callback_sequence;
-    if (callback_sequence == 0) callback_sequence = ++s_wifi_survey_next_callback_sequence;
+    if (callback_sequence == 0)
+        callback_sequence = ++s_wifi_survey_next_callback_sequence;
     auto *context = new (std::nothrow) wifi_survey_scan_context{request, callback_sequence};
-    if (context == nullptr || s_wifi_survey_context_mutex == nullptr ||
-        s_wifi_survey_scan_queue == nullptr || s_wifi_survey_callback_done == nullptr) {
+    if (context == nullptr || s_wifi_survey_context_mutex == nullptr || s_wifi_survey_scan_queue == nullptr ||
+        s_wifi_survey_callback_done == nullptr) {
         delete context;
         s_wifi_survey.fail_scan(request);
         append_line("wifi survey scan unavailable\n");
@@ -1646,7 +1913,8 @@ void process_wifi_survey(lv_timer_t *)
     const esp_err_t error = cyberdeck_apps::service_ports::wifi_scan_passive(on_wifi_survey_scan_done, context);
     if (error != ESP_OK) {
         (void)xSemaphoreTake(s_wifi_survey_context_mutex, portMAX_DELAY);
-        if (s_wifi_survey_scan_context == context) s_wifi_survey_scan_context = nullptr;
+        if (s_wifi_survey_scan_context == context)
+            s_wifi_survey_scan_context = nullptr;
         xSemaphoreGive(s_wifi_survey_context_mutex);
         delete context;
         s_wifi_survey.fail_scan(request);
@@ -1694,26 +1962,30 @@ std::string wifi_audit_save_path() {
     return std::string("/sdcard/wifi-audit/") + filename;
 }
 
-std::string wifi_survey_save_path()
-{
+std::string wifi_survey_save_path() {
     const time_t now = time(nullptr);
-    if (now < static_cast<time_t>(1577836800)) return {};
+    if (now < static_cast<time_t>(1577836800))
+        return {};
     struct tm utc{};
-    if (gmtime_r(&now, &utc) == nullptr) return {};
+    if (gmtime_r(&now, &utc) == nullptr)
+        return {};
     const cyberdeck_clock_time_t utc_time = {static_cast<int16_t>(utc.tm_year + 1900),
-        static_cast<uint8_t>(utc.tm_mon + 1), static_cast<uint8_t>(utc.tm_mday),
-        static_cast<uint8_t>(utc.tm_hour), static_cast<uint8_t>(utc.tm_min)};
+                                             static_cast<uint8_t>(utc.tm_mon + 1), static_cast<uint8_t>(utc.tm_mday),
+                                             static_cast<uint8_t>(utc.tm_hour), static_cast<uint8_t>(utc.tm_min)};
     cyberdeck_clock_time_t local{};
-    if (!cyberdeck_clock_from_utc(&utc_time, CYBERDECK_CLOCK_GMT_MINUS_3_OFFSET_MIN, &local)) return {};
+    if (!cyberdeck_clock_from_utc(&utc_time, CYBERDECK_CLOCK_GMT_MINUS_3_OFFSET_MIN, &local))
+        return {};
     char path[64]{};
-    const int written = std::snprintf(path, sizeof(path),
-        "/sdcard/wifi-survey/wifi-survey-%04d%02u%02u-%02u%02u%02u.txt",
+    const int written = std::snprintf(
+        path, sizeof(path), "/sdcard/wifi-survey/wifi-survey-%04d%02u%02u-%02u%02u%02u.txt",
         static_cast<int>(local.year), static_cast<unsigned>(local.month), static_cast<unsigned>(local.day),
         static_cast<unsigned>(local.hour), static_cast<unsigned>(local.minute), static_cast<unsigned>(utc.tm_sec));
     return written > 0 && static_cast<std::size_t>(written) < sizeof(path) ? std::string(path) : std::string{};
 }
 
 void process_wifi_audit(lv_timer_t *) {
+    if (!ui_ingress_open())
+        return;
     const auto value = s_wifi_audit.snapshot_view();
     if (value.token != 0 &&
         (value.status == cyberdeck_wifi_audit::state::ready || value.status == cyberdeck_wifi_audit::state::error) &&
@@ -1821,7 +2093,8 @@ std::string get_rendered_output(const cyberdeck_shell_console::line_view &view, 
             output += "Press ENTER again to forget, ESC to keep.\n";
         }
     }
-    if (s_wifi_survey.active()) output += s_wifi_survey.render();
+    if (s_wifi_survey.active())
+        output += s_wifi_survey.render();
     if (ble_list_is_visible())
         output += s_ble_model.devices().render();
     const cyberdeck_ble::screen ble_screen = s_ble_model.current_screen();
@@ -1867,8 +2140,10 @@ bool music_manager_action(cyberdeck_music_manager::action action, void *) {
             std::clamp<int>(state.volume + (action == cyberdeck_music_manager::action::volume_up ? 1 : -1), 0, 50);
         return app.player_command("volume " + std::to_string(volume)).status == cyberdeck_apps::result_status::handled;
     }
-    case cyberdeck_music_manager::action::next: return app.player_command("next").status == cyberdeck_apps::result_status::handled;
-    case cyberdeck_music_manager::action::previous: return app.player_command("prev").status == cyberdeck_apps::result_status::handled;
+    case cyberdeck_music_manager::action::next:
+        return app.player_command("next").status == cyberdeck_apps::result_status::handled;
+    case cyberdeck_music_manager::action::previous:
+        return app.player_command("prev").status == cyberdeck_apps::result_status::handled;
     case cyberdeck_music_manager::action::select_next:
         return s_music_view.move_browser_selection(1);
     case cyberdeck_music_manager::action::select_previous:
@@ -1924,25 +2199,35 @@ void music_command_close_player(void *) {
 cyberdeck_music_command_input::key music_input_key(uint32_t key) {
     using music_key = cyberdeck_music_command_input::key;
     switch (key) {
-    case LV_KEY_ESC: return music_key::escape;
-    case LV_KEY_ENTER: return music_key::enter;
-    case LV_KEY_BACKSPACE: return music_key::backspace;
-    case LV_KEY_DEL: return music_key::del;
-    case LV_KEY_LEFT: return music_key::left;
-    case LV_KEY_RIGHT: return music_key::right;
-    case LV_KEY_HOME: return music_key::home;
-    case LV_KEY_END: return music_key::end;
-    default: return music_key::other;
+    case LV_KEY_ESC:
+        return music_key::escape;
+    case LV_KEY_ENTER:
+        return music_key::enter;
+    case LV_KEY_BACKSPACE:
+        return music_key::backspace;
+    case LV_KEY_DEL:
+        return music_key::del;
+    case LV_KEY_LEFT:
+        return music_key::left;
+    case LV_KEY_RIGHT:
+        return music_key::right;
+    case LV_KEY_HOME:
+        return music_key::home;
+    case LV_KEY_END:
+        return music_key::end;
+    default:
+        return music_key::other;
     }
 }
 bool music_command_key(uint32_t raw_key) {
     using cyberdeck_music_command_input::key_result;
     const auto result = s_music_command_input.handle(music_input_key(raw_key), music_command_execute, nullptr,
-                                                      music_command_close_player, nullptr);
+                                                     music_command_close_player, nullptr);
     s_music_view.set_command_open(s_music_command_input.is_open());
     s_music_view.set_command_text(s_music_command_input.text());
     s_music_view.set_command_cursor(s_music_command_input.cursor());
-    if (result == key_result::executed) s_music_view.render(s_music_command_input.feedback());
+    if (result == key_result::executed)
+        s_music_view.render(s_music_command_input.feedback());
     return result != key_result::ignored;
 }
 
@@ -1979,18 +2264,25 @@ void music_view_action(std::string_view name, void *) {
         }
         return;
     }
-    if (name == "toggle") (void)s_music_manager.handle(cyberdeck_music_manager::key::enter);
+    if (name == "toggle")
+        (void)s_music_manager.handle(cyberdeck_music_manager::key::enter);
     else if (name == "seek_back" || name == "seek_forward")
         (void)music_manager_action(name == "seek_back" ? cyberdeck_music_manager::action::seek_back
-                                                         : cyberdeck_music_manager::action::seek_forward, nullptr);
+                                                       : cyberdeck_music_manager::action::seek_forward,
+                                   nullptr);
     else if (name == "volume_up" || name == "volume_down") {
         (void)s_music_manager.handle(name == "volume_up" ? cyberdeck_music_manager::key::volume_up
-                                                            : cyberdeck_music_manager::key::volume_down);
-    } else if (name == "play_selected") (void)s_music_manager.handle(cyberdeck_music_manager::key::play_selected);
-    else if (name == "next") (void)s_music_manager.handle(cyberdeck_music_manager::key::right);
-    else if (name == "prev") (void)s_music_manager.handle(cyberdeck_music_manager::key::left);
-    else if (name == "select_next") (void)s_music_view.move_selection(1);
-    else if (name == "select_previous") (void)s_music_view.move_selection(-1);
+                                                         : cyberdeck_music_manager::key::volume_down);
+    } else if (name == "play_selected")
+        (void)s_music_manager.handle(cyberdeck_music_manager::key::play_selected);
+    else if (name == "next")
+        (void)s_music_manager.handle(cyberdeck_music_manager::key::right);
+    else if (name == "prev")
+        (void)s_music_manager.handle(cyberdeck_music_manager::key::left);
+    else if (name == "select_next")
+        (void)s_music_view.move_selection(1);
+    else if (name == "select_previous")
+        (void)s_music_view.move_selection(-1);
 }
 
 void render_terminal() {
@@ -2082,14 +2374,19 @@ void editor_view_action(std::string_view action, void *) {
 }
 
 void append_output(const char *data, size_t len, bool repaint) {
-    if (!data || !len) return;
+    if (!data || !len)
+        return;
     s_scrollback.append(data, len);
     s_terminal_output_dirty = true;
-    if (repaint) render_terminal();
+    if (repaint)
+        render_terminal();
 }
 
 void process_terminal_output(lv_timer_t *) {
-    if (s_terminal_output_dirty) render_terminal();
+    if (!ui_ingress_open())
+        return;
+    if (s_terminal_output_dirty)
+        render_terminal();
 }
 
 void reset_ssh_output_filter() {
@@ -2226,12 +2523,15 @@ void on_ssh_state(ssh_client_generation_t generation, ssh_client_state_t state, 
 }
 
 void process_ssh_events(lv_timer_t *) {
+    if (!ui_ingress_open())
+        return;
     if (s_ssh_event_queue == nullptr)
         return;
     /* Reclaim into the shared slot instead of a local copy: the queue element
      * must not be materialized on the LVGL task stack. */
     while (xQueueReceive(s_ssh_event_queue, &s_ssh_event_slot, 0) == pdTRUE) {
-        if (s_ssh_event_slot.generation != s_ssh_expected_generation) continue;
+        if (s_ssh_event_slot.generation != s_ssh_expected_generation)
+            continue;
         if (s_ssh_event_slot.discard_epoch > s_ssh_applied_discard_epoch) {
             /* A queue gap can leave an ANSI sequence half-consumed.  Drop only
              * that uncertain parser tail; never synthesize or replay bytes. */
@@ -2248,6 +2548,10 @@ void process_ssh_events(lv_timer_t *) {
 }
 
 void focused(lv_event_t *event) {
+    /* A0: init falho fecha o ingresso antes de qualquer acesso a UI parcial;
+     * no boot normal (ready) o modal/touch fisico seguem intactos. */
+    if (!ui_ingress_open())
+        return;
     (void)event;
     if (s_keyboard && !tab5_keyboard_is_connected()) {
         lv_keyboard_set_textarea(s_keyboard, s_terminal);
@@ -2261,6 +2565,10 @@ void focused(lv_event_t *event) {
 }
 
 void virtual_keyboard_changed(lv_event_t *event) {
+    /* A0: init falho fecha o ingresso antes de qualquer acesso a UI parcial;
+     * no boot normal (ready) o modal/touch fisico seguem intactos. */
+    if (!ui_ingress_open())
+        return;
     if (!event || lv_event_get_target(event) != s_keyboard || !s_keyboard)
         return;
     const uint32_t button = lv_keyboard_get_selected_button(s_keyboard);
@@ -2278,11 +2586,20 @@ void virtual_keyboard_changed(lv_event_t *event) {
 }
 
 void terminal_insert(lv_event_t *event) {
-    if (s_ota_visible) return;
-    if (cyberdeck_poweroff_pending()) return;
+    /* A0: init falho fecha o ingresso antes de qualquer acesso a UI parcial;
+     * no boot normal (ready) o modal/touch fisico seguem intactos. */
+    if (!ui_ingress_open())
+        return;
+    if (!portal_input_allowed(cyberdeck_portal::input_fence::source::remote))
+        return;
+    if (s_ota_visible)
+        return;
+    if (cyberdeck_poweroff_pending())
+        return;
     if (!event || s_rendering || !s_terminal)
         return;
-    if (image_view_active()) return;
+    if (image_view_active())
+        return;
     const char *inserted = static_cast<const char *>(lv_event_get_param(event));
     if (!inserted || !*inserted)
         return;
@@ -2315,7 +2632,7 @@ void terminal_insert(lv_event_t *event) {
         }
         if (inserted[1] == '\0' && (inserted[0] == '+' || inserted[0] == '-'))
             (void)s_music_manager.handle(inserted[0] == '+' ? cyberdeck_music_manager::key::volume_up
-                                                             : cyberdeck_music_manager::key::volume_down);
+                                                            : cyberdeck_music_manager::key::volume_down);
         return;
     }
 
@@ -2334,8 +2651,16 @@ void terminal_insert(lv_event_t *event) {
 }
 
 void terminal_changed(lv_event_t *) {
-    if (s_ota_visible) return;
-    if (cyberdeck_poweroff_pending()) return;
+    /* A0: init falho fecha o ingresso antes de qualquer acesso a UI parcial;
+     * no boot normal (ready) o modal/touch fisico seguem intactos. */
+    if (!ui_ingress_open())
+        return;
+    if (!portal_input_allowed(cyberdeck_portal::input_fence::source::remote))
+        return;
+    if (s_ota_visible)
+        return;
+    if (cyberdeck_poweroff_pending())
+        return;
     if (s_rendering || !s_terminal)
         return;
     const char *text = lv_textarea_get_text(s_terminal);
@@ -2366,16 +2691,24 @@ void terminal_changed(lv_event_t *) {
 }
 
 void terminal_key(lv_event_t *event) {
+    /* A0: init falho fecha o ingresso antes de qualquer acesso a UI parcial;
+     * no boot normal (ready) o modal/touch fisico seguem intactos. */
+    if (!ui_ingress_open())
+        return;
+    if (!portal_input_allowed(cyberdeck_portal::input_fence::source::remote))
+        return;
     if (s_ota_visible) {
         if (event != nullptr) {
             const uint32_t key = lv_event_get_key(event);
-            if (key == LV_KEY_ENTER || key == LV_KEY_ESC) (void)cyberdeck_ota::decide(key == LV_KEY_ENTER);
+            if (key == LV_KEY_ENTER || key == LV_KEY_ESC)
+                (void)cyberdeck_ota::decide(key == LV_KEY_ENTER);
             lv_event_stop_processing(event);
             lv_event_stop_bubbling(event);
         }
         return;
     }
-    if (cyberdeck_poweroff_pending()) return;
+    if (cyberdeck_poweroff_pending())
+        return;
     if (!event || s_rendering)
         return;
     uint32_t key = lv_event_get_key(event);
@@ -2546,25 +2879,26 @@ bool shell_session_host::wifi_survey_active() const {
     return s_wifi_survey.active();
 }
 bool shell_session_host::wifi_survey_start(std::uint32_t duration_seconds) {
-    if (!wifi_enabled() || s_wifi_survey.active() || s_wifi_ui_state != cyberdeck_shell_session::wifi_ui_state_t::IDLE ||
-        s_wifi_survey_scan_queue == nullptr || s_wifi_survey_context_mutex == nullptr ||
-        s_wifi_survey_callback_done == nullptr) return false;
+    if (!wifi_enabled() || s_wifi_survey.active() ||
+        s_wifi_ui_state != cyberdeck_shell_session::wifi_ui_state_t::IDLE || s_wifi_survey_scan_queue == nullptr ||
+        s_wifi_survey_context_mutex == nullptr || s_wifi_survey_callback_done == nullptr)
+        return false;
     (void)xSemaphoreTake(s_wifi_survey_context_mutex, portMAX_DELAY);
     bool scan_busy = s_wifi_survey_scan_context != nullptr;
     xSemaphoreGive(s_wifi_survey_context_mutex);
-    if (s_wifi_scan_context_mutex != nullptr &&
-        xSemaphoreTake(s_wifi_scan_context_mutex, portMAX_DELAY) == pdTRUE) {
+    if (s_wifi_scan_context_mutex != nullptr && xSemaphoreTake(s_wifi_scan_context_mutex, portMAX_DELAY) == pdTRUE) {
         scan_busy = scan_busy || s_wifi_scan_context != nullptr;
         xSemaphoreGive(s_wifi_scan_context_mutex);
     }
-    if (scan_busy || !s_wifi_survey.start(duration_seconds,
-            static_cast<std::uint64_t>(esp_timer_get_time() / 1000))) return false;
+    if (scan_busy || !s_wifi_survey.start(duration_seconds, static_cast<std::uint64_t>(esp_timer_get_time() / 1000)))
+        return false;
     wifi_survey_export_controller().cancel_confirmation();
     render_terminal();
     return true;
 }
 bool shell_session_host::wifi_survey_cancel() {
-    if (!s_wifi_survey.cancel()) return false;
+    if (!s_wifi_survey.cancel())
+        return false;
     wifi_survey_export_controller().cancel_confirmation();
     cancel_wifi_survey_scan();
     append_line(s_wifi_survey.render());
@@ -2618,13 +2952,18 @@ bool shell_session_host::wifi_survey_export(bool confirm, bool masked) {
         return false;
     }
     if (admission != cyberdeck_wifi_survey_export::admission_result::accepted) {
-        const char *reason = admission == cyberdeck_wifi_survey_export::admission_result::full ? "queue_full" :
-            admission == cyberdeck_wifi_survey_export::admission_result::unavailable ? "worker_unavailable" :
-            admission == cyberdeck_wifi_survey_export::admission_result::expired ? "pending_expired" : "rejected";
+        const char *reason = admission == cyberdeck_wifi_survey_export::admission_result::full        ? "queue_full"
+                             : admission == cyberdeck_wifi_survey_export::admission_result::cancelled ? "fence_active"
+                             : admission == cyberdeck_wifi_survey_export::admission_result::unavailable
+                                 ? "worker_unavailable"
+                             : admission == cyberdeck_wifi_survey_export::admission_result::expired ? "pending_expired"
+                                                                                                    : "rejected";
         ESP_LOGW("cyberdeck_ui", "wifi survey export rejected: reason=%s", reason);
         append_line(admission == cyberdeck_wifi_survey_export::admission_result::full
-            ? "wifi survey export busy; confirmation remains available for retry\n"
-            : "wifi survey export admission failed; confirmation remains available\n");
+                        ? "wifi survey export busy; confirmation remains available for retry\n"
+                    : admission == cyberdeck_wifi_survey_export::admission_result::cancelled
+                        ? "wifi survey export cancelled; system is shutting down\n"
+                        : "wifi survey export admission failed; confirmation remains available\n");
         return false;
     }
     return true;
@@ -2782,18 +3121,22 @@ void editor_local_key(uint32_t key) {
         route(LV_KEY_ENTER, cyberdeck_editor::key::enter);
 }
 void local_key(uint32_t key) {
+    if (s_portal_visible)
+        return;
     if (s_ota_visible) {
-        if (key == LV_KEY_ENTER || key == LV_KEY_ESC) (void)cyberdeck_ota::decide(key == LV_KEY_ENTER);
+        if (key == LV_KEY_ENTER || key == LV_KEY_ESC)
+            (void)cyberdeck_ota::decide(key == LV_KEY_ENTER);
         return;
     }
     if (image_local_key(key))
         return;
     if (music_view_opening()) {
-        const auto mapped = key == LV_KEY_ENTER ? cyberdeck_music_manager::key::enter
-            : key == LV_KEY_LEFT ? cyberdeck_music_manager::key::left
-            : key == LV_KEY_RIGHT ? cyberdeck_music_manager::key::right
-            : key == LV_KEY_UP ? cyberdeck_music_manager::key::up
-            : key == LV_KEY_DOWN ? cyberdeck_music_manager::key::down : cyberdeck_music_manager::key::other;
+        const auto mapped = key == LV_KEY_ENTER   ? cyberdeck_music_manager::key::enter
+                            : key == LV_KEY_LEFT  ? cyberdeck_music_manager::key::left
+                            : key == LV_KEY_RIGHT ? cyberdeck_music_manager::key::right
+                            : key == LV_KEY_UP    ? cyberdeck_music_manager::key::up
+                            : key == LV_KEY_DOWN  ? cyberdeck_music_manager::key::down
+                                                  : cyberdeck_music_manager::key::other;
         (void)s_music_manager.handle(mapped);
         return;
     }
@@ -2803,11 +3146,12 @@ void local_key(uint32_t key) {
         return;
     }
     if (s_music_ui_active) {
-        const auto mapped = key == LV_KEY_ENTER ? cyberdeck_music_manager::key::enter
-            : key == LV_KEY_LEFT ? cyberdeck_music_manager::key::left
-            : key == LV_KEY_RIGHT ? cyberdeck_music_manager::key::right
-            : key == LV_KEY_UP ? cyberdeck_music_manager::key::up
-            : key == LV_KEY_DOWN ? cyberdeck_music_manager::key::down : cyberdeck_music_manager::key::other;
+        const auto mapped = key == LV_KEY_ENTER   ? cyberdeck_music_manager::key::enter
+                            : key == LV_KEY_LEFT  ? cyberdeck_music_manager::key::left
+                            : key == LV_KEY_RIGHT ? cyberdeck_music_manager::key::right
+                            : key == LV_KEY_UP    ? cyberdeck_music_manager::key::up
+                            : key == LV_KEY_DOWN  ? cyberdeck_music_manager::key::down
+                                                  : cyberdeck_music_manager::key::other;
         (void)s_music_manager.handle(mapped);
         return;
     }
@@ -2815,24 +3159,55 @@ void local_key(uint32_t key) {
 }
 
 void music_indicator_action(void *) {
+    /* A0: init falho fecha o ingresso antes de qualquer acesso/execucao; o
+     * toque fisico normal no indicador (boot ok) segue funcionando. */
+    if (!ui_ingress_open())
+        return;
+    /* Inicio de app por caminho de UI: negado quando o fence esta armado. */
+    if (!portal_input_allowed(cyberdeck_portal::input_fence::source::remote))
+        return;
     (void)cyberdeck_apps::global_runtime().execute_line("music");
 }
 
 void ota_decision_button(lv_event_t *event) {
+    if (!ui_ingress_open())
+        return;
     if (lv_event_get_code(event) == LV_EVENT_CLICKED)
         (void)cyberdeck_ota::decide(reinterpret_cast<uintptr_t>(lv_event_get_user_data(event)) != 0);
 }
 
+void portal_request_close() {
+    if (!s_portal_visible || s_portal_closing || s_portal_request_close == nullptr ||
+        !s_portal_request_close())
+        return;
+    s_portal_closing = true;
+    lv_label_set_text(s_portal_title, "Encerrando portal...");
+    lv_label_set_text(s_portal_address, "");
+    lv_label_set_text(s_portal_code, "");
+    lv_obj_set_hidden(s_portal_close_button, true);
+}
+
+void portal_close_button(lv_event_t *event) {
+    lv_indev_t *indev = lv_indev_get_act();
+    if (lv_event_get_code(event) == LV_EVENT_CLICKED && indev != nullptr &&
+        lv_indev_get_type(indev) == LV_INDEV_TYPE_POINTER)
+        portal_request_close();
+}
+
 void process_ota_confirmation(lv_timer_t *) {
+    if (!ui_ingress_open())
+        return;
     const int64_t refresh_started_us = esp_timer_get_time();
     const auto current = cyberdeck_ota::status();
     if (current.silent || current.state == cyberdeck_ota::phase::idle ||
         current.state == cyberdeck_ota::phase::failed) {
-        if (s_ota_modal) lv_obj_set_hidden(s_ota_modal, true);
+        if (s_ota_modal)
+            lv_obj_set_hidden(s_ota_modal, true);
         s_ota_visible = false;
         return;
     }
-    if (s_menu == nullptr) return;
+    if (s_menu == nullptr)
+        return;
     screen_off_turn_on();
     if (s_ota_modal == nullptr) {
         // The window manager owns s_menu and deletes its children during teardown.
@@ -2861,20 +3236,22 @@ void process_ota_confirmation(lv_timer_t *) {
     }
     const bool awaiting_confirmation = current.state == cyberdeck_ota::phase::awaiting_confirmation;
     for (auto *button : s_ota_confirm_buttons)
-        if (button) lv_obj_set_hidden(button, !awaiting_confirmation);
+        if (button)
+            lv_obj_set_hidden(button, !awaiting_confirmation);
 
     char message[144]{};
     if (awaiting_confirmation) {
-        std::snprintf(message, sizeof(message), "Autorizar firmware %s?\n%lu bytes  SHA256 %.8s\nEnter: enviar   Esc: cancelar",
-                      current.version, static_cast<unsigned long>(current.total), current.sha256);
+        std::snprintf(message, sizeof(message),
+                      "Autorizar firmware %s?\n%lu bytes  SHA256 %.8s\nEnter: enviar   Esc: cancelar", current.version,
+                      static_cast<unsigned long>(current.total), current.sha256);
     } else if (current.state == cyberdeck_ota::phase::approved_upload) {
         std::snprintf(message, sizeof(message), "Firmware %s autorizado.\nAguardando envio...\nPrazo: %u s",
                       current.version, current.remaining_seconds);
     } else if (current.state == cyberdeck_ota::phase::receiving) {
-        const unsigned percent = current.total == 0 ? 0 :
-            static_cast<unsigned>((current.received * 100) / current.total);
-        std::snprintf(message, sizeof(message), "Enviando firmware %s\n%u%% (%lu/%lu bytes)", current.version,
-                      percent, static_cast<unsigned long>(current.received), static_cast<unsigned long>(current.total));
+        const unsigned percent =
+            current.total == 0 ? 0 : static_cast<unsigned>((current.received * 100) / current.total);
+        std::snprintf(message, sizeof(message), "Enviando firmware %s\n%u%% (%lu/%lu bytes)", current.version, percent,
+                      static_cast<unsigned long>(current.received), static_cast<unsigned long>(current.total));
     } else {
         std::snprintf(message, sizeof(message), "Firmware %s validado.\nReiniciando...", current.version);
     }
@@ -2886,6 +3263,208 @@ void process_ota_confirmation(lv_timer_t *) {
 }
 
 } // namespace
+
+namespace cyberdeck_portal::view_ui {
+
+bool bind_close(request_close_fn request) {
+    if (s_portal_visible || request == nullptr)
+        return false;
+    s_portal_request_close = request;
+    return true;
+}
+
+bool show_preparing() {
+    if (!ui_ingress_open() || s_screen == nullptr || s_portal_request_close == nullptr ||
+        s_portal_visible || s_ota_visible)
+        return false;
+    if (s_portal_modal == nullptr) {
+        /* Child of the content root (like the OTA modal): the window manager
+         * owns `s_menu` and deletes its children on teardown, and the overlay
+         * stays visible to `ui.dump`/`screen.dump` for on-device validation. */
+        if (s_menu == nullptr)
+            return false;
+        s_portal_modal = lv_btn_create(s_menu);
+        lv_obj_set_ignore_layout(s_portal_modal, true);
+        lv_obj_set_size(s_portal_modal, lv_pct(100), lv_pct(100));
+        lv_obj_set_pos(s_portal_modal, 0, 0);
+        lv_obj_set_style_bg_color(s_portal_modal, BLACK, 0);
+        lv_obj_set_style_border_width(s_portal_modal, 0, 0);
+        lv_obj_set_style_radius(s_portal_modal, 0, 0);
+        lv_obj_set_style_shadow_width(s_portal_modal, 0, 0);
+        s_portal_title = lv_label_create(s_portal_modal);
+        lv_obj_set_style_text_color(s_portal_title, WHITE, 0);
+        lv_obj_align(s_portal_title, LV_ALIGN_CENTER, 0, -100);
+        s_portal_address = lv_label_create(s_portal_modal);
+        lv_obj_set_style_text_color(s_portal_address, WHITE, 0);
+        lv_obj_align(s_portal_address, LV_ALIGN_CENTER, 0, -35);
+        s_portal_code = lv_label_create(s_portal_modal);
+        lv_obj_set_style_text_color(s_portal_code, WHITE, 0);
+        lv_obj_align(s_portal_code, LV_ALIGN_CENTER, 0, 20);
+        s_portal_close_button = lv_btn_create(s_portal_modal);
+        lv_obj_set_size(s_portal_close_button, 180, 56);
+        lv_obj_align(s_portal_close_button, LV_ALIGN_CENTER, 0, 110);
+        lv_obj_set_style_bg_color(s_portal_close_button, BUTTON, 0);
+        flatten_btn_chrome(s_portal_close_button);
+        lv_obj_add_event_cb(s_portal_close_button, portal_close_button, LV_EVENT_CLICKED, nullptr);
+        auto *caption = lv_label_create(s_portal_close_button);
+        lv_label_set_text(caption, "Fechar");
+        lv_obj_center(caption);
+    }
+    lv_label_set_text(s_portal_title, "Portal SD - Preparando acesso exclusivo");
+    lv_label_set_text(s_portal_address, "");
+    lv_label_set_text(s_portal_code, "");
+    lv_obj_set_hidden(s_portal_close_button, false);
+    lv_obj_set_hidden(s_portal_modal, false);
+    lv_obj_move_foreground(s_portal_modal);
+    s_portal_closing = false;
+    s_portal_failed = false;
+    s_portal_visible = true;
+    screen_off_turn_on();
+    return true;
+}
+
+bool show_active(const char *address, const char *code) {
+    if (!s_portal_visible || s_portal_closing || !cyberdeck_portal::http::active() ||
+        address == nullptr || code == nullptr ||
+        strnlen(address, 65) == 0 || strnlen(address, 65) > 64 || strnlen(code, 7) != 6)
+        return false;
+    for (std::size_t index = 0; index < 6; ++index)
+        if (!std::isalnum(static_cast<unsigned char>(code[index])) ||
+            static_cast<unsigned char>(code[index]) > 0x7f)
+            return false;
+    for (const unsigned char *p = reinterpret_cast<const unsigned char *>(address); *p != 0; ++p)
+        if (*p < 0x21 || *p > 0x7e)
+            return false;
+    lv_label_set_text(s_portal_title, "Portal SD - Acesso pela LAN");
+    lv_label_set_text(s_portal_address, address);
+    char display_code[16]{};
+    std::snprintf(display_code, sizeof(display_code), "Codigo: %.6s", code);
+    lv_label_set_text(s_portal_code, display_code);
+    std::memset(display_code, 0, sizeof(display_code));
+    return true;
+}
+
+void show_failed() {
+    if (!s_portal_visible)
+        return;
+    lv_label_set_text(s_portal_title, "Portal pendente - toque em Fechar para tentar de novo");
+    lv_label_set_text(s_portal_address, "");
+    lv_label_set_text(s_portal_code, "");
+    /* A failed close or rollback keeps the surface: reopening `closing` and the
+     * button is what turns the same physical key into a retry. */
+    s_portal_failed = true;
+    s_portal_closing = false;
+    if (s_portal_close_button != nullptr)
+        lv_obj_set_hidden(s_portal_close_button, false);
+}
+
+bool finish_close() {
+    if (!s_portal_visible || (!s_portal_closing && !s_portal_failed) ||
+        !cyberdeck_sd_io::global_normal_access_ready())
+        return false;
+    lv_label_set_text(s_portal_address, "");
+    lv_label_set_text(s_portal_code, "");
+    lv_obj_set_hidden(s_portal_modal, true);
+    s_portal_closing = false;
+    s_portal_failed = false;
+    s_portal_visible = false;
+    return true;
+}
+
+bool visible() {
+    return s_portal_visible;
+}
+
+} // namespace cyberdeck_portal::view_ui
+
+namespace {
+
+/* Platform ports for the portal lifecycle. Every LVGL touch happens under the
+ * display lock here, so the lifecycle worker never owns UI details; the close
+ * request only enqueues and never stops HTTP or the SD by itself. */
+bool portal_show_preparing(void *) {
+    if (!bsp_display_lock(pdMS_TO_TICKS(1000)))
+        return false;
+    const bool ok = cyberdeck_portal::view_ui::show_preparing();
+    bsp_display_unlock();
+    return ok;
+}
+
+bool portal_show_active(void *, const char *address, const char *code) {
+    if (!bsp_display_lock(pdMS_TO_TICKS(1000)))
+        return false;
+    const bool ok = cyberdeck_portal::view_ui::show_active(address, code);
+    bsp_display_unlock();
+    return ok;
+}
+
+bool portal_show_failed(void *) {
+    if (!bsp_display_lock(pdMS_TO_TICKS(1000)))
+        return false;
+    cyberdeck_portal::view_ui::show_failed();
+    bsp_display_unlock();
+    return true;
+}
+
+bool portal_finish_close(void *) {
+    if (!bsp_display_lock(pdMS_TO_TICKS(1000)))
+        return false;
+    const bool ok = cyberdeck_portal::view_ui::finish_close();
+    bsp_display_unlock();
+    return ok;
+}
+
+bool portal_local_address(void *, char *out, std::size_t capacity) {
+    if (out == nullptr || capacity == 0)
+        return false;
+    wifi_status_t snapshot = {};
+    if (!s_shell_session_host.wifi_status(&snapshot) || !snapshot.connected || snapshot.ip[0] == '\0')
+        return false;
+    std::strncpy(out, snapshot.ip, capacity - 1);
+    out[capacity - 1] = '\0';
+    return true;
+}
+
+bool portal_open_allowed(void *) {
+    return ui_ingress_open() && !s_ota_visible && !s_portal_visible && s_menu != nullptr;
+}
+
+void portal_report(void *, const char *line) {
+    if (line == nullptr || !bsp_display_lock(pdMS_TO_TICKS(1000)))
+        return;
+    /* The terminal helpers take a complete line; the caller passes no newline. */
+    std::string text(line);
+    text.push_back('\n');
+    append_line(text);
+    bsp_display_unlock();
+}
+
+bool portal_restore_normal(void *) {
+    s_cat_attempted = true;
+    s_cat_worker_ready = cyberdeck_cat_worker_start("/sdcard", on_cat_result, nullptr);
+    s_cat_presence = s_cat_worker_ready ? ui_resource_presence::present : ui_resource_presence::unknown;
+    s_completion_attempted = true;
+    s_completion_worker_ready = cyberdeck_completion_worker::start("/sdcard", on_completion_result, nullptr);
+    s_completion_presence = s_completion_worker_ready ? ui_resource_presence::present : ui_resource_presence::unknown;
+    /* Only after both workers are back does the fence release the keyboard. */
+    (void)s_portal_input_fence.resume_after_restore(s_cat_worker_ready && s_completion_worker_ready);
+    return s_cat_worker_ready && s_completion_worker_ready;
+}
+
+const cyberdeck_portal::lifecycle::ui_ports s_portal_lifecycle_ports{
+    nullptr,
+    portal_show_preparing,
+    portal_show_active,
+    portal_show_failed,
+    portal_finish_close,
+    portal_local_address,
+    portal_open_allowed,
+    portal_report,
+    portal_restore_normal,
+};
+
+} // namespace
+
 
 extern "C" esp_err_t cyberdeck_ui_term_dump(char *buffer, size_t capacity, size_t *out_bytes, int *out_truncated) {
     if (out_bytes == nullptr || out_truncated == nullptr || (capacity > 0 && buffer == nullptr)) {
@@ -2936,7 +3515,8 @@ struct wifi_console_adapter final : cyberdeck_wifi_console::port {
     status current_status() override {
         status result{};
         wifi_status_t snapshot = {};
-        if (!s_shell_session_host.wifi_status(&snapshot)) return result;
+        if (!s_shell_session_host.wifi_status(&snapshot))
+            return result;
         result.available = true;
         result.enabled = s_shell_session_host.wifi_enabled();
         result.connected = snapshot.connected;
@@ -2948,8 +3528,10 @@ struct wifi_console_adapter final : cyberdeck_wifi_console::port {
     }
 
     search_outcome begin_search() override {
-        if (s_wifi_survey.active()) return search_outcome::survey_active;
-        if (!s_shell_session_host.wifi_enabled()) return search_outcome::disabled;
+        if (s_wifi_survey.active())
+            return search_outcome::survey_active;
+        if (!s_shell_session_host.wifi_enabled())
+            return search_outcome::disabled;
         s_wifi_ui_state = cyberdeck_shell_session::wifi_ui_state_t::SCANNING;
         s_wifi_model.begin_search();
         s_wifi_scan_generation = s_wifi_model.active_scan_token();
@@ -2974,18 +3556,22 @@ struct wifi_console_adapter final : cyberdeck_wifi_console::port {
         return saved_outcome::opened;
     }
 
-    void audit_begin() override { s_shell_session_host.wifi_audit_begin(); }
+    void audit_begin() override {
+        s_shell_session_host.wifi_audit_begin();
+    }
 
     save_outcome audit_save() override {
         const std::string path = s_shell_session_host.build_wifi_audit_save_path();
-        if (path.empty() || !s_shell_session_host.wifi_audit_save(path)) return save_outcome::unavailable;
+        if (path.empty() || !s_shell_session_host.wifi_audit_save(path))
+            return save_outcome::unavailable;
         return save_outcome::requested;
     }
 
     survey_start_outcome survey_start(std::uint32_t duration_seconds) override {
-        if (!s_shell_session_host.wifi_enabled()) return survey_start_outcome::disabled;
+        if (!s_shell_session_host.wifi_enabled())
+            return survey_start_outcome::disabled;
         return s_shell_session_host.wifi_survey_start(duration_seconds) ? survey_start_outcome::started
-                                                                       : survey_start_outcome::refused;
+                                                                        : survey_start_outcome::refused;
     }
 
     survey_action_outcome survey_cancel() override {
@@ -3006,7 +3592,9 @@ struct ssh_console_adapter final : cyberdeck_ssh_console::port {
         s_shell_session_host.set_ssh_visible(true);
         return s_shell_session_host.ssh_connect(user, host, port) == ESP_OK;
     }
-    void log_error(const char *message) override { s_shell_session_host.log_event('E', "ssh", message); }
+    void log_error(const char *message) override {
+        s_shell_session_host.log_event('E', "ssh", message);
+    }
 };
 
 struct bluetooth_console_adapter final : cyberdeck_bluetooth_console::port {
@@ -3047,7 +3635,9 @@ struct bluetooth_console_adapter final : cyberdeck_bluetooth_console::port {
 };
 
 struct battery_console_adapter final : cyberdeck_battery_console::port {
-    bool protection_started() override { return s_shell_session_host.battery_protection_started(); }
+    bool protection_started() override {
+        return s_shell_session_host.battery_protection_started();
+    }
     bool set_protection(bool enabled) override {
         return s_shell_session_host.battery_protection_set_enabled(enabled);
     }
@@ -3060,15 +3650,21 @@ struct battery_console_adapter final : cyberdeck_battery_console::port {
 };
 
 struct screen_console_adapter final : cyberdeck_screen_console::port {
-    void turn_on() override { s_shell_session_host.screen_turn_on(); }
-    void turn_off() override { s_shell_session_host.screen_turn_off(); }
+    void turn_on() override {
+        s_shell_session_host.screen_turn_on();
+    }
+    void turn_off() override {
+        s_shell_session_host.screen_turn_off();
+    }
     bool set_timeout_minutes(std::uint16_t minutes) override {
         return s_shell_session_host.screen_set_timeout_minutes(minutes) == ESP_OK;
     }
 };
 
 struct event_log_console_adapter final : cyberdeck_event_log_console::port {
-    std::string recent_events(std::size_t count) override { return s_shell_session_host.recent_events(count); }
+    std::string recent_events(std::size_t count) override {
+        return s_shell_session_host.recent_events(count);
+    }
 };
 
 wifi_console_adapter s_wifi_console_adapter;
@@ -3095,69 +3691,80 @@ extern "C" esp_err_t cyberdeck_ui_init(void) {
     cyberdeck_battery_console_app::global_application().attach(s_battery_console_adapter);
     cyberdeck_screen_console_app::global_application().attach(s_screen_console_adapter);
     cyberdeck_event_log_console_app::global_application().attach(s_event_log_console_adapter);
-    if (!s_keyboard_dispatch.start(on_keyboard_event, nullptr))
-        return ESP_ERR_NO_MEM;
+    s_keyboard_attempted = true; /* ANTES do start */
+    if (!s_keyboard_dispatch.start(on_keyboard_event, nullptr)) {
+        /* start falso: pode ter alocado parcialmente => unknown (nunca absent). */
+        s_keyboard_presence = ui_resource_presence::unknown;
+        return ui_init_failed(ESP_ERR_NO_MEM);
+    }
+    s_keyboard_presence = ui_resource_presence::present;
     s_wifi_state_queue = xQueueCreate(1, sizeof(wifi_state_update));
     if (s_wifi_state_queue == nullptr) {
-        destroy_ui_resource_handles();
-        return ESP_ERR_NO_MEM;
+        return ui_init_failed(ESP_ERR_NO_MEM);
     }
     if (s_wifi_survey_export_queue == nullptr)
-        s_wifi_survey_export_queue = xQueueCreate(WIFI_SURVEY_EXPORT_QUEUE_CAPACITY,
-                                                   sizeof(survey_export_job *));
+        s_wifi_survey_export_queue = xQueueCreate(WIFI_SURVEY_EXPORT_QUEUE_CAPACITY, sizeof(survey_export_job *));
     if (s_wifi_survey_export_results == nullptr)
-        s_wifi_survey_export_results = xQueueCreate(WIFI_SURVEY_EXPORT_QUEUE_CAPACITY,
-                                                     sizeof(survey_export_result));
-    if (s_wifi_survey_export_queue == nullptr || s_wifi_survey_export_results == nullptr) {
-        destroy_ui_resource_handles();
-        return ESP_ERR_NO_MEM;
+        s_wifi_survey_export_results = xQueueCreate(WIFI_SURVEY_EXPORT_QUEUE_CAPACITY, sizeof(survey_export_result));
+    /* App-lifetime e criado ANTES de qualquer guarda fail-closed que o le. */
+    if (s_wifi_survey_export_done == nullptr)
+        s_wifi_survey_export_done = xSemaphoreCreateBinary();
+    if (s_wifi_survey_export_queue == nullptr || s_wifi_survey_export_results == nullptr ||
+        s_wifi_survey_export_done == nullptr) {
+        return ui_init_failed(ESP_ERR_NO_MEM);
     }
-    if (s_wifi_survey_export_task == nullptr &&
-        xTaskCreate(wifi_survey_export_worker, "wifi_survey_io", 8192, nullptr, 4,
-                    &s_wifi_survey_export_task) != pdPASS) {
-        s_wifi_survey_export_task = nullptr;
-        destroy_ui_resource_handles();
-        return ESP_ERR_NO_MEM;
+    /* Depois de um quiesce bem-sucedido o worker nao e recriado e a admissao
+     * continua fechada (fence sticky por boot). */
+    if (!s_wifi_survey_export_stopped.load(std::memory_order_acquire)) {
+        if (s_wifi_survey_export_task == nullptr && xTaskCreate(wifi_survey_export_worker, "wifi_survey_io", 8192,
+                                                                nullptr, 4, &s_wifi_survey_export_task) != pdPASS) {
+            s_wifi_survey_export_task = nullptr;
+            return ui_init_failed(ESP_ERR_NO_MEM);
+        }
     }
     /* Keep one late result alongside the current scan.  Generation checks
      * discard it without allowing it to starve the newer result. */
     s_wifi_scan_queue = xQueueCreate(2, sizeof(wifi_scan_result *));
     s_wifi_scan_context_mutex = xSemaphoreCreateMutex();
-    if (s_wifi_survey_scan_queue == nullptr) s_wifi_survey_scan_queue = xQueueCreate(2, sizeof(wifi_survey_scan_result *));
-    if (s_wifi_survey_context_mutex == nullptr) s_wifi_survey_context_mutex = xSemaphoreCreateMutex();
-    if (s_wifi_survey_callback_done == nullptr) s_wifi_survey_callback_done = xSemaphoreCreateBinary();
-    if (s_wifi_scan_queue == nullptr || s_wifi_scan_context_mutex == nullptr ||
-        s_wifi_survey_scan_queue == nullptr || s_wifi_survey_context_mutex == nullptr ||
-        s_wifi_survey_callback_done == nullptr) {
-        destroy_ui_resource_handles();
-        return ESP_ERR_NO_MEM;
+    if (s_wifi_survey_scan_queue == nullptr)
+        s_wifi_survey_scan_queue = xQueueCreate(2, sizeof(wifi_survey_scan_result *));
+    if (s_wifi_survey_context_mutex == nullptr)
+        s_wifi_survey_context_mutex = xSemaphoreCreateMutex();
+    if (s_wifi_survey_callback_done == nullptr)
+        s_wifi_survey_callback_done = xSemaphoreCreateBinary();
+    if (s_wifi_scan_queue == nullptr || s_wifi_scan_context_mutex == nullptr || s_wifi_survey_scan_queue == nullptr ||
+        s_wifi_survey_context_mutex == nullptr || s_wifi_survey_callback_done == nullptr) {
+        return ui_init_failed(ESP_ERR_NO_MEM);
     }
     s_ble_event_queue = xQueueCreate(9, sizeof(ble_mgr_event_t));
     if (s_ble_event_queue == nullptr) {
-        destroy_ui_resource_handles();
-        return ESP_ERR_NO_MEM;
+        return ui_init_failed(ESP_ERR_NO_MEM);
     }
     s_ssh_event_queue = xQueueCreate(k_ssh_event_queue_capacity, sizeof(ssh_ui_event));
     if (s_ssh_event_queue == nullptr) {
-        destroy_ui_resource_handles();
-        return ESP_ERR_NO_MEM;
+        return ui_init_failed(ESP_ERR_NO_MEM);
     }
     s_ble_observer = cyberdeck_apps::service_ports::ble_register_observer(on_ble_event, nullptr);
+    s_cat_attempted = true;
     s_cat_worker_ready = cyberdeck_cat_worker_start("/sdcard", on_cat_result, nullptr);
-    s_completion_worker_ready =
-        cyberdeck_completion_worker::start("/sdcard", on_completion_result, nullptr);
+    s_cat_presence = s_cat_worker_ready ? ui_resource_presence::present : ui_resource_presence::unknown;
+    s_completion_attempted = true;
+    s_completion_worker_ready = cyberdeck_completion_worker::start("/sdcard", on_completion_result, nullptr);
+    s_completion_presence = s_completion_worker_ready ? ui_resource_presence::present : ui_resource_presence::unknown;
+    cyberdeck_portal::global_application().bind_open(&cyberdeck_portal::lifecycle::request_open);
+    (void)cyberdeck_portal::view_ui::bind_close(&cyberdeck_portal::lifecycle::request_close);
+    if (!cyberdeck_portal::lifecycle::start(s_portal_lifecycle_ports)) {
+        ESP_LOGW("cyberdeck_ui", "portal lifecycle unavailable; `portal` stays closed");
+    }
     auto &window_manager = cyberdeck_window_manager_adapter::global();
     if (!window_manager.init()) {
-        destroy_ui_resource_handles();
-        return ESP_ERR_NO_MEM;
+        return ui_init_failed(ESP_ERR_NO_MEM);
     }
     if (window_manager.policy().create(1, s_shell_view_context) != cyberdeck_window_manager::view_status::ok) {
-        destroy_ui_resource_handles();
-        return ESP_ERR_NO_MEM;
+        return ui_init_failed(ESP_ERR_NO_MEM);
     }
     if (window_manager.policy().create(2, s_editor_view_context) != cyberdeck_window_manager::view_status::ok) {
-        destroy_ui_resource_handles();
-        return ESP_ERR_NO_MEM;
+        return ui_init_failed(ESP_ERR_NO_MEM);
     }
     cyberdeck_editor::global_application().bind_input(
         cyberdeck_apps::input_facade(cyberdeck_apps::global_runtime().app_grant("cyberdeck.editor"),
@@ -3167,18 +3774,23 @@ extern "C" esp_err_t cyberdeck_ui_init(void) {
     s_menu = window_manager.content();
     s_music_manager.bind(music_manager_action, music_manager_close, nullptr);
     if (!s_music_view.create(s_menu, music_view_action, nullptr)) {
-        destroy_ui_resource_handles();
-        return ESP_ERR_NO_MEM;
+        return ui_init_failed(ESP_ERR_NO_MEM);
     }
     style_base(s_menu, BLACK, WHITE);
     lv_obj_set_style_pad_all(s_menu, 0, 0);
     disable_scrolling(s_menu);
     if (!s_header_view.create(window_manager.system_bar())) {
-        destroy_ui_resource_handles();
-        return ESP_ERR_NO_MEM;
+        return ui_init_failed(ESP_ERR_NO_MEM);
     }
     s_header_view.set_music_action(music_indicator_action, nullptr);
-    cyberdeck_apps::service_ports::wifi_set_state_callback(on_wifi_state, nullptr);
+    s_wifi_listener_attempted = true; /* ANTES do registro */
+    {
+        /* PRES: o resultado e observado para presenca, mas o tratamento de boot
+         * continua o mesmo (nao cria novo exit de init). */
+        const esp_err_t wifi_register = cyberdeck_apps::service_ports::wifi_set_state_callback(on_wifi_state, nullptr);
+        s_wifi_listener_presence =
+            wifi_register == ESP_OK ? ui_resource_presence::present : ui_resource_presence::unknown;
+    }
     s_last_clock_text.clear();
     update_clock(nullptr);
     /* Prime the header once.  cyberdeck_ui_init runs before
@@ -3203,15 +3815,13 @@ extern "C" esp_err_t cyberdeck_ui_init(void) {
         s_ble_timer == nullptr || s_ssh_timer == nullptr || s_wifi_audit_timer == nullptr ||
         s_wifi_survey_timer == nullptr || s_battery_timer == nullptr || s_terminal_output_timer == nullptr ||
         s_music_status_timer == nullptr || s_image_status_timer == nullptr || s_ota_timer == nullptr) {
-        destroy_ui_resource_handles();
-        return ESP_ERR_NO_MEM;
+        return ui_init_failed(ESP_ERR_NO_MEM);
     }
     const cyberdeck_terminal_view::callbacks terminal_callbacks{
         focused, terminal_insert, terminal_changed, terminal_key, virtual_keyboard_changed, terminal_geometry_changed};
     if (!s_terminal_view.create(s_screen, s_menu, TERMINAL_LIMIT, terminal_callbacks) ||
         !s_editor_view.create(s_menu, editor_view_action, nullptr)) {
-        destroy_ui_resource_handles();
-        return ESP_ERR_NO_MEM;
+        return ui_init_failed(ESP_ERR_NO_MEM);
     }
     s_terminal = s_terminal_view.textarea();
     reset_ssh_output_filter();
@@ -3226,12 +3836,65 @@ extern "C" esp_err_t cyberdeck_ui_init(void) {
     s_terminal_output_dirty = true;
 
     s_keyboard = s_terminal_view.keyboard();
+    s_ui_init_failed = false;
     s_ui_ready = true;
     return ESP_OK;
 }
 
+extern "C" void cyberdeck_serial_click_teardown(void) __attribute__((weak));
+
+extern "C" cyberdeck_ui_ack_step cyberdeck_ui_remove_wifi_listener(std::uint32_t timeout_ms) {
+    /* A1/W: ESP_OK (inclui absent idempotente do bounded) => ack. */
+    const esp_err_t removed = wifi_mgr_remove_state_callback_bounded(on_wifi_state, nullptr, timeout_ms);
+    if (removed == ESP_OK)
+        return cyberdeck_ui_ack_step::ack;
+    if (removed == ESP_ERR_TIMEOUT)
+        return cyberdeck_ui_ack_step::timeout;
+    return cyberdeck_ui_ack_step::invalid;
+}
+
+extern "C" cyberdeck_ui_ack_step cyberdeck_ui_stop_keyboard_dispatcher(std::uint32_t timeout_ms) {
+    /* A1/K: somente o stop TIPADO (nunca o void/legacy). */
+    switch (s_keyboard_dispatch.stop(timeout_ms)) {
+    case cyberdeck_keyboard_dispatch::stop_result::ack:
+        return cyberdeck_ui_ack_step::ack;
+    case cyberdeck_keyboard_dispatch::stop_result::timeout:
+        return cyberdeck_ui_ack_step::timeout;
+    case cyberdeck_keyboard_dispatch::stop_result::invalid:
+    default:
+        return cyberdeck_ui_ack_step::invalid;
+    }
+}
+
+extern "C" bool cyberdeck_ui_resource_presence(ui_resource_presence_snapshot *out) {
+    /* Fail-closed: nada copiado antes da falha e nunca cross-task (contrato no
+     * header — mesma task do init, depois de ela retornar erro). */
+    if (out == nullptr)
+        return false;
+    if (!s_ui_init_failed)
+        return false; /* fail-closed: nada copiado antes da falha */
+    *out = s_failure_presence;
+    return true;
+}
+
 extern "C" void cyberdeck_ui_deinit(void) {
-    if (s_ota_timer != nullptr) { lv_timer_del(s_ota_timer); s_ota_timer = nullptr; }
+    /* The portal lifecycle owns the SD while the screen is visible; refuse the
+     * teardown instead of leaving the volume granted to a dead UI. */
+    cyberdeck_portal::lifecycle::stop();
+
+    if (s_portal_visible)
+        return;
+    /* Antes de destruir qualquer widget: cancela jobs de clique pendentes sob a
+     * POSSE do LVGL (lock do display), pois lv_async_call_cancel e a remocao de
+     * event callbacks exigem esse ownership.  No host o simbolo e fraco. */
+    if (cyberdeck_serial_click_teardown != nullptr && bsp_display_lock(pdMS_TO_TICKS(1000))) {
+        cyberdeck_serial_click_teardown();
+        bsp_display_unlock();
+    }
+    if (s_ota_timer != nullptr) {
+        lv_timer_del(s_ota_timer);
+        s_ota_timer = nullptr;
+    }
     s_ota_modal = nullptr;
     s_ota_title = nullptr;
     s_ota_confirm_buttons[0] = nullptr;
@@ -3239,25 +3902,83 @@ extern "C" void cyberdeck_ui_deinit(void) {
     s_ota_visible = false;
     s_cat_worker_ready = false;
     s_completion_worker_ready = false;
-    destroy_ui_resource_handles();
+    if (!destroy_ui_resource_handles()) {
+        ESP_LOGW("cyberdeck_ui", "cleanup fail-closed: UI preservada");
+        return;
+    }
 }
 
 extern "C" void cyberdeck_keyboard_input(const char *text, size_t length, uint8_t modifier, uint32_t special_key) {
-    if (cyberdeck_poweroff_pending()) return;
-    (void)s_keyboard_dispatch.submit(text, length, modifier, special_key);
+    if (cyberdeck_poweroff_pending())
+        return;
+    /* Wrapper fisico e unico chamador de submit_physical (header privado). */
+    (void)cyberdeck_keyboard_dispatch::submit_physical(text, length, modifier, special_key);
 }
 
 extern "C" bool cyberdeck_keyboard_wait_delivered(uint32_t timeout_ms) {
     return s_keyboard_dispatch.wait_delivered(timeout_ms);
 }
 
+extern "C" bool cyberdeck_keyboard_submit_token(const char *text, size_t length, uint8_t modifier, uint32_t special_key,
+                                                uint32_t *token_out) {
+    cyberdeck_keyboard_dispatch::submission submission{};
+    const auto result = s_keyboard_dispatch.submit_reporting(text, length, modifier, special_key, true, &submission);
+    if (result != cyberdeck_keyboard_dispatch::submit_result::queued)
+        return false;
+    if (token_out != nullptr)
+        *token_out = submission.token;
+    return true;
+}
+
+extern "C" int cyberdeck_keyboard_submit_token_ex(const char *text, size_t length, uint8_t modifier,
+                                                  uint32_t special_key, uint32_t *token_out) {
+    cyberdeck_keyboard_dispatch::submission submission{};
+    const auto result = s_keyboard_dispatch.submit_reporting(text, length, modifier, special_key, true, &submission);
+    if (token_out != nullptr)
+        *token_out = submission.token;
+    switch (result) {
+    case cyberdeck_keyboard_dispatch::submit_result::queued:
+        return 0;
+    case cyberdeck_keyboard_dispatch::submit_result::rejected_fenced:
+        return 1;
+    case cyberdeck_keyboard_dispatch::submit_result::rejected_invalid:
+        return 2;
+    case cyberdeck_keyboard_dispatch::submit_result::unavailable:
+    default:
+        return 3;
+    }
+}
+
+extern "C" int cyberdeck_keyboard_wait_token(uint32_t token, uint32_t timeout_ms) {
+    switch (s_keyboard_dispatch.wait_delivered(token, timeout_ms)) {
+    case cyberdeck_keyboard_dispatch::delivery_result::delivered:
+        return 0;
+    case cyberdeck_keyboard_dispatch::delivery_result::cancelled:
+        return 1;
+    case cyberdeck_keyboard_dispatch::delivery_result::denied_fenced:
+        return 2;
+    case cyberdeck_keyboard_dispatch::delivery_result::timeout:
+        return 3;
+    case cyberdeck_keyboard_dispatch::delivery_result::invalid:
+    case cyberdeck_keyboard_dispatch::delivery_result::busy:
+    case cyberdeck_keyboard_dispatch::delivery_result::pending:
+    default:
+        return 4;
+    }
+}
+
+extern "C" bool cyberdeck_keyboard_release_token(uint32_t token) {
+    return s_keyboard_dispatch.release(token);
+}
+
 extern "C" bool cyberdeck_keyboard_submit_reporting(const char *text, size_t length, uint8_t modifier,
                                                     uint32_t special_key) {
-    if (cyberdeck_poweroff_pending()) return false;
+    if (cyberdeck_poweroff_pending())
+        return false;
     /* Um evento anterior pode ter expirado na espera e ainda sinalizar depois;
      * descartar o residuo evita que a espera do proximo retorne cedo. */
     (void)s_keyboard_dispatch.wait_delivered(0);
-    return s_keyboard_dispatch.submit(text, length, modifier, special_key, true);
+    return s_keyboard_dispatch.submit_reporting(text, length, modifier, special_key, true);
 }
 
 extern "C" bool cyberdeck_ui_poweroff_freeze(uint32_t timeout_ms) {
@@ -3265,7 +3986,7 @@ extern "C" bool cyberdeck_ui_poweroff_freeze(uint32_t timeout_ms) {
         return false;
     for (auto *timer :
          {s_clock_timer, s_wifi_state_timer, s_wifi_scan_timer, s_ble_timer, s_ssh_timer, s_wifi_audit_timer,
-           s_wifi_survey_timer, s_battery_timer, s_terminal_output_timer, s_music_status_timer, s_ota_timer}) {
+          s_wifi_survey_timer, s_battery_timer, s_terminal_output_timer, s_music_status_timer, s_ota_timer}) {
         if (timer != nullptr)
             lv_timer_pause(timer);
     }
@@ -3278,8 +3999,57 @@ extern "C" bool cyberdeck_ui_audit_quiesce(uint32_t timeout_ms) {
     return s_wifi_audit.quiesce(timeout_ms);
 }
 
+extern "C" bool cyberdeck_ui_audit_save_drain(uint32_t timeout_ms) {
+    /* The controller publishes/retains the pending save ACK inside the call;
+     * `timeout_ms` documents the handoff window and keeps the seam explicit. */
+    (void)timeout_ms;
+    (void)s_wifi_audit.drain_save();
+    return true;
+}
+
+/* Quiesce do survey export: NAO usa LVGL/bsp_display_lock, nao para o radio,
+ * nao fecha o SD e nao deleta a task. Chamar de task fora da LVGL. */
+namespace cyberdeck_portal::input_fence {
+policy &cyberdeck_ui_portal_input_policy() {
+    return s_portal_input_fence;
+}
+} // namespace cyberdeck_portal::input_fence
+
+extern "C" bool cyberdeck_ui_portal_input_fence(uint32_t timeout_ms) {
+    if (!cyberdeck_portal::input_fence::k_arm_allowed) {
+        /* Nao chamavel nesta sub-slice: clique sintetico do serial ainda chega
+         * direto ao LVGL.  Recusa armar em vez de dar falsa seguranca. */
+        return false;
+    }
+    /* O worker nao possui o display lock. A pausa dos cliques toma esse lock
+     * apenas com o saldo restante e emite uma prova reversivel de drain. */
+    const std::uint64_t started = static_cast<std::uint64_t>(esp_timer_get_time()) / 1000ULL;
+    s_portal_input_fence.arm();
+    cyberdeck_display_click::pause_admission();
+    (void)s_keyboard_dispatch.drain_remote_pending();
+    const auto queued = s_keyboard_dispatch.pending();
+    const std::uint64_t elapsed = static_cast<std::uint64_t>(esp_timer_get_time()) / 1000ULL - started;
+    const bool click_drained =
+        queued.remote == 0 && elapsed < static_cast<std::uint64_t>(timeout_ms) &&
+        cyberdeck_display_click::pause_for_serial_stop(timeout_ms - static_cast<std::uint32_t>(elapsed));
+    const std::uint64_t total_elapsed = static_cast<std::uint64_t>(esp_timer_get_time()) / 1000ULL - started;
+    if (!click_drained || total_elapsed >= static_cast<std::uint64_t>(timeout_ms)) {
+        /* Sem ACK de ambos os canais, entrada e clique ficam pausados.
+         * Somente o dono do lifecycle pode tentar a restauracao. */
+        s_portal_input_fence.mark_timeout();
+        return false;
+    }
+    return true;
+}
+
+extern "C" bool cyberdeck_ui_survey_export_quiesce(uint32_t timeout_ms) {
+    return wifi_survey_export_lifecycle().quiesce(timeout_ms) ==
+           cyberdeck_wifi_survey_export::quiesce_result::completed;
+}
+
 extern "C" void cyberdeck_ui_poweroff_message(const char *message) {
-    if (message == nullptr || !bsp_display_lock(pdMS_TO_TICKS(1000))) return;
+    if (message == nullptr || !bsp_display_lock(pdMS_TO_TICKS(1000)))
+        return;
     append_output(message, strlen(message), false);
     render_terminal();
     bsp_display_unlock();

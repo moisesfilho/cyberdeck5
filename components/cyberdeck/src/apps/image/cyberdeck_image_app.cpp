@@ -1,5 +1,7 @@
 #include "apps/image/cyberdeck_image_app.h"
 
+#include "platform/storage/cyberdeck_sd_io_coordinator.h"
+
 #include "apps/image/cyberdeck_image_list.h"
 #include "apps/runtime/cyberdeck_app_storage.h"
 
@@ -25,6 +27,11 @@ constexpr char k_tag[] = "image";
  * timeout nothing is freed while the worker may still use it. */
 constexpr std::uint32_t k_worker_join_budget_ms = 200;
 
+/* Sticky for this boot: a failed close() means an FD may still be open, so no
+ * future orchestrator may issue the portal grant even after the worker joins.
+ * Nothing in this application clears it; only a reboot does. */
+static std::atomic<bool> s_image_owner_unsafe{false};
+
 /* Command-bearing foreground app: `image <path>` opens the file, the arrows
  * browse the directory list and Esc returns to the shell.  The command carries
  * an argument and opens the foreground by itself, so
@@ -35,7 +42,7 @@ constexpr std::uint32_t k_worker_join_budget_ms = 200;
 constexpr cyberdeck_apps::manifest k_manifest{
     "cyberdeck.image_viewer",
     "Image viewer",
-    "1.0.3",
+    "1.0.4",
     "Foreground image viewer (BMP, JPEG, PNG)",
     "",
     {},
@@ -150,6 +157,15 @@ bool application::start() {
     state_.store(viewer_state::idle);
     running_ = true;
     return true;
+}
+
+bool application::quiesce() {
+    /* Phase-2 handoff hook: the existing bounded stop() already cancels and
+     * joins the worker (200 ms) without force-deleting the task; on timeout it
+     * keeps every resource and returns false. A sticky close() failure refuses
+     * the handoff even when the worker joined: the FD may still be open. */
+    const bool joined = stop();
+    return joined && !s_image_owner_unsafe.load(std::memory_order_acquire);
 }
 
 bool application::stop() {
@@ -299,6 +315,17 @@ void application::worker_entry(void *context) {
 }
 
 void application::run_job(const job &value) {
+    /* NEG-OWNER-IMG-01/02: no filesystem access before the global READ lease.
+     * The lease is retained until the last DIR/FD is closed and the decode is
+     * published (the local ends with this function). A closing/closed gate
+     * refuses the job without any path I/O and cancels the persistent worker so
+     * the orchestrator's bounded quiesce joins it quickly. */
+    cyberdeck_sd_io::lease sd_read_lease = cyberdeck_sd_io::acquire_global(cyberdeck_sd_io::access::read);
+    if (!sd_read_lease) {
+        cancel_.store(true, std::memory_order_release);
+        return;
+    }
+
     decode_ops ops = default_decode_ops();
     ops.context = this;
     ops.cancelled = [](void *context) {
@@ -347,6 +374,10 @@ void application::run_job(const job &value) {
         scan.cancelled = [](void *context) {
             return static_cast<application *>(context)->cancel_.load(std::memory_order_acquire);
         };
+        /* Close uncertainty inside the listing probe (closedir/close) must fail
+         * the boot's owner safety even while the READ lease is still held. */
+        scan.uncertain_close_context = this;
+        scan.uncertain_close = [](void *) { s_image_owner_unsafe.store(true, std::memory_order_release); };
         /* The requested file is offered even when it sorts beyond the ordinary
          * window; the scan itself proves it is an eligible image of this
          * directory, so the pin cannot bypass the path/extension/size filters. */
@@ -390,7 +421,16 @@ void application::run_job(const job &value) {
     }
     decoded_image decoded{};
     const decode_result result = decode_descriptor(ops, descriptor, file_bytes, format, decoded);
-    (void)close(descriptor);
+    /* A failed close() leaves the descriptor state unknown: never retry it
+     * blindly, never publish and mark the boot owner-unsafe so quiesce()/grant
+     * fail closed. */
+    const int close_error = close(descriptor);
+    if (close_error != 0) {
+        s_image_owner_unsafe.store(true, std::memory_order_release);
+        release_decoded(decoded, ops);
+        fail(value, "image: cannot close file");
+        return;
+    }
     if (result.state == decode_status::cancelled)
         return;
     if (result.state != decode_status::ok) {

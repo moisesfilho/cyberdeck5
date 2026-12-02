@@ -16,3 +16,6 @@ tests/host/**/test_*
 !tests/host/**/*.cpp
 !tests/host/**/*.h
 !tests/host/**/*.py
+
+# Executaveis dos harnesses (diretorios *_harness) tambem sao artefatos locais.
+tests/host/**/*_bin

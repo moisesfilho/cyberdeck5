@@ -1,15 +1,16 @@
 #include "apps/system/cyberdeck_system_apps.h"
 
-#include "apps/bluetooth/ble_mgr.h"
 #include "apps/battery/cyberdeck_battery_console_app.h"
+#include "apps/bluetooth/ble_mgr.h"
 #include "apps/bluetooth/cyberdeck_bluetooth_console_app.h"
 #include "apps/demo/cyberdeck_demo_app.h"
 #include "apps/editor/cyberdeck_editor_app.h"
 #include "apps/event_log/cyberdeck_event_log_console_app.h"
 #include "apps/image/cyberdeck_image_app.h"
-#include "apps/network/cyberdeck_netdiag_app.h"
 #include "apps/music/cyberdeck_music_app.h"
+#include "apps/network/cyberdeck_netdiag_app.h"
 #include "apps/ota/cyberdeck_ota.h"
+#include "apps/portal/cyberdeck_portal_app.h"
 #include "apps/runtime/cyberdeck_app_runtime.h"
 #include "apps/runtime/cyberdeck_resource_catalog.h"
 #include "apps/runtime/cyberdeck_sd_package.h"
@@ -28,6 +29,7 @@
 #include "platform/usb/cyberdeck_usb_audio_host.h"
 
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
@@ -42,6 +44,10 @@ constexpr uint32_t k_wifi_lifecycle_timeout_ms = 8000;
 constexpr uint32_t k_ble_wifi_ready_timeout_ms = 15000;
 constexpr uint32_t k_ble_wifi_ready_poll_ms = 100;
 constexpr uint32_t k_time_sync_lifecycle_timeout_ms = 9000;
+/* R3: orcamento UNICO do stop do screenshot (remove bounded do listener +
+ * server stop compartilham o mesmo deadline monotonic).  Casado com o
+ * lifecycle_timeout_ms do manifesto cyberdeck.screenshot. */
+constexpr uint32_t k_screenshot_lifecycle_timeout_ms = 1000;
 constexpr uint32_t k_ssh_task_stack_bytes = 24576;
 constexpr uint32_t k_ssh_event_queue_depth = 8;
 constexpr uint32_t k_ble_host_task_stack_bytes = 8192;
@@ -74,11 +80,31 @@ bool start_screenshot() {
     return true;
 }
 
+/* R3: o screenshot e o owner do proprio slot de listener.  O stop usa UM
+ * deadline monotonic: o remove bounded do callback e o server stop dividem o
+ * MESMO orcamento.  So ESP_OK (inclui absent, que o manager bounded devolve
+ * como OK) autoriza o server stop; timeout/reentrante/invalido/saldo zero
+ * retornam false sem tocar no servidor, retendo task/fila/mutex/HTTP
+ * handlers/contexto e o estado running do app para retry. */
 bool stop_screenshot() {
-    const esp_err_t removed = wifi_mgr_remove_state_callback(screenshot_server_wifi_state, nullptr);
-    if (removed != ESP_OK && removed != ESP_ERR_NOT_FOUND)
-        return false;
-    return screenshot_server_stop(1000) == ESP_OK;
+    const int64_t started_us = esp_timer_get_time();
+    const auto remaining_ms = [&]() -> uint32_t {
+        const int64_t elapsed_ms = (esp_timer_get_time() - started_us) / 1000;
+        if (elapsed_ms <= 0)
+            return k_screenshot_lifecycle_timeout_ms;
+        if (elapsed_ms >= static_cast<int64_t>(k_screenshot_lifecycle_timeout_ms))
+            return 0;
+        return static_cast<uint32_t>(k_screenshot_lifecycle_timeout_ms - elapsed_ms);
+    };
+    const uint32_t remove_ms = remaining_ms();
+    if (remove_ms == 0)
+        return false; /* saldo zero: nem tenta o remove nem o server stop */
+    if (wifi_mgr_remove_state_callback_bounded(screenshot_server_wifi_state, nullptr, remove_ms) != ESP_OK)
+        return false; /* callback em voo/reentrante/invalido: retem tudo */
+    const uint32_t server_ms = remaining_ms();
+    if (server_ms == 0)
+        return false; /* ACK do remove mas sem saldo: servidor retido */
+    return screenshot_server_stop(server_ms) == ESP_OK;
 }
 
 bool start_wifi() {
@@ -198,8 +224,8 @@ cyberdeck_apps::manifest make_manifest(std::string_view id, std::string_view nam
                                        cyberdeck_apps::app_type type = cyberdeck_apps::app_type::service,
                                        std::initializer_list<std::string_view> capabilities = {},
                                        std::uint32_t stack_bytes = 0, std::uint32_t queue_depth = 0,
-                                        std::initializer_list<std::string_view> commands = {},
-                                        std::string_view version = "1.0.0") {
+                                       std::initializer_list<std::string_view> commands = {},
+                                       std::string_view version = "1.0.0") {
     cyberdeck_apps::manifest item{id, name, version, description, {}};
     for (const std::string_view dependency : dependencies) {
         if (item.dependency_count == item.dependencies.size())
@@ -259,13 +285,12 @@ service_application s_ssh{make_manifest("cyberdeck.ssh", "SSH service", "Asynchr
                                         cyberdeck_apps::app_type::background, {"network", "storage"},
                                         k_ssh_task_stack_bytes, k_ssh_event_queue_depth),
                           start_ssh, stop_ssh, true};
-service_application s_screenshot{make_manifest("cyberdeck.screenshot", "Screenshot service",
-                                               "Local-network telemetry and control HTTP endpoints",
-                                               {"cyberdeck.event_log", "cyberdeck.wifi"}, {"display", "network", "storage"}, 1000,
-                                               cyberdeck_apps::app_type::service, {"display", "network", "storage"},
-                                               k_screenshot_task_stack_bytes, k_screenshot_control_queue_depth,
-                                               {}, "1.1.1"),
-                                  start_screenshot, stop_screenshot, true};
+service_application s_screenshot{
+    make_manifest("cyberdeck.screenshot", "Screenshot service", "Local-network telemetry and control HTTP endpoints",
+                  {"cyberdeck.event_log", "cyberdeck.wifi"}, {"display", "network", "storage"}, 1000,
+                  cyberdeck_apps::app_type::service, {"display", "network", "storage"}, k_screenshot_task_stack_bytes,
+                  k_screenshot_control_queue_depth, {}, "1.1.1"),
+    start_screenshot, stop_screenshot, true};
 /* The runtime models shared buses (display/network/ble/serial/...) but not the
  * USB host controller, so this service declares no resource and grants none;
  * inventing a name would make register_application() reject the manifest. */
@@ -274,21 +299,19 @@ service_application s_usb_audio_host{
                   {"cyberdeck.event_log"}, {}, 4000, cyberdeck_apps::app_type::service, {}, 8192, 8),
     start_usb_audio_host, stop_usb_audio_host, true};
 service_application s_bluetooth{make_manifest("cyberdeck.bluetooth", "Bluetooth service", "ESP-Hosted BLE manager",
-                                               {"cyberdeck.event_log"}, {"ble"}, 1000,
-                                               cyberdeck_apps::app_type::background, {"ble"},
-                                               k_ble_host_task_stack_bytes, k_ble_command_queue_depth),
-                                 start_bluetooth, stop_bluetooth, false};
+                                              {"cyberdeck.event_log"}, {"ble"}, 1000,
+                                              cyberdeck_apps::app_type::background, {"ble"},
+                                              k_ble_host_task_stack_bytes, k_ble_command_queue_depth),
+                                start_bluetooth, stop_bluetooth, false};
 service_application s_time_sync{
     make_manifest("cyberdeck.time_sync", "UTC time synchronization", "Bounded HTTPS UTC clock synchronization",
                   {"cyberdeck.event_log", "cyberdeck.wifi"}, {"network", "clock"}, k_time_sync_lifecycle_timeout_ms,
                   cyberdeck_apps::app_type::background, {"network", "clock"}, 16384, 1),
     start_time_sync, stop_time_sync, true};
 service_application s_ota{
-    make_manifest("cyberdeck.ota", "OTA firmware service", "Authenticated LAN firmware updates",
-                   {"cyberdeck.wifi"}, {"network"}, 2000,
-                   cyberdeck_apps::app_type::service, {"network"}, 8192, 1, {}, "1.0.2"),
-    []() { return cyberdeck_ota::start() == ESP_OK; },
-    []() { return cyberdeck_ota::stop(2000) == ESP_OK; }, true};
+    make_manifest("cyberdeck.ota", "OTA firmware service", "Authenticated LAN firmware updates", {"cyberdeck.wifi"},
+                  {"network"}, 2000, cyberdeck_apps::app_type::service, {"network"}, 8192, 1, {}, "1.0.2"),
+    []() { return cyberdeck_ota::start() == ESP_OK; }, []() { return cyberdeck_ota::stop(2000) == ESP_OK; }, true};
 
 /* The six console applications keep one manifest per migrated shell command.
  * They own no console, declare no dependency on the service they talk to and
@@ -308,6 +331,7 @@ cyberdeck_apps::application *const k_apps[] = {
     &cyberdeck_editor::global_application(),
     &cyberdeck_netdiag::global_application(),
     &cyberdeck_music::global_application(),
+    &cyberdeck_portal::global_application(),
     &cyberdeck_image::global_application(),
     &cyberdeck_wifi_console_app::global_application(),
     &cyberdeck_ssh_console_app::global_application(),
@@ -362,11 +386,13 @@ extern "C" esp_err_t cyberdeck_system_apps_start(void) {
     cyberdeck_apps::runtime &runtime = cyberdeck_apps::global_runtime();
     const bool all_started = runtime.start_all();
     if (!all_started) {
-        for (const char *id : {"cyberdeck.event_log", "cyberdeck.shell", "cyberdeck.wifi", "cyberdeck.serial",
-                               "cyberdeck.ssh", "cyberdeck.screenshot", "cyberdeck.bluetooth", "cyberdeck.time_sync",
-                                "cyberdeck.ota", "cyberdeck.demo", "cyberdeck.editor", "cyberdeck.netdiag", "cyberdeck.music",
-                                "cyberdeck.image_viewer", "cyberdeck.usb_audio",
-                               "cyberdeck.wifi.shell", "cyberdeck.ssh.shell", "cyberdeck.bluetooth.shell",
+        for (const char *id : {"cyberdeck.event_log",     "cyberdeck.shell",        "cyberdeck.wifi",
+                               "cyberdeck.serial",        "cyberdeck.ssh",          "cyberdeck.screenshot",
+                               "cyberdeck.bluetooth",     "cyberdeck.time_sync",    "cyberdeck.ota",
+                                "cyberdeck.demo",          "cyberdeck.editor",       "cyberdeck.netdiag",
+                                "cyberdeck.portal",
+                               "cyberdeck.music",         "cyberdeck.image_viewer", "cyberdeck.usb_audio",
+                               "cyberdeck.wifi.shell",    "cyberdeck.ssh.shell",    "cyberdeck.bluetooth.shell",
                                "cyberdeck.battery.shell", "cyberdeck.screen.shell", "cyberdeck.event_log.shell"}) {
             if (runtime.state(id) == cyberdeck_apps::app_state::failed) {
                 cyberdeck_recovery::record_app_error(id, runtime.failure_reason(id).data());

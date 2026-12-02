@@ -99,7 +99,7 @@ def main() -> int:
     require("window_manager.policy().create(2, s_editor_view_context)" in UI and
             "global_application().bind_input" in UI and "s_editor_view.create" in UI,
             "editor surface must be created and bound through the window manager")
-    cleanup = UI[UI.index("void destroy_ui_resource_handles") :]
+    cleanup = UI[UI.index("bool destroy_ui_resource_handles") :]
     before(cleanup, "global_application().unbind_input()", "s_editor_view.destroy()",
            "input must be unbound before editor surface destruction")
     require("s_editor_view_context = {}" in cleanup and "s_editor_view.destroy()" in cleanup,

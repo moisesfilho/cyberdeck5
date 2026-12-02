@@ -518,10 +518,14 @@ def check_ui_shell_and_serial(failures: list[str]) -> None:
     # channel is allowed, and the host protocol regression carries all forms.
     require_all(failures, '"ui.type"' in serial and "exec_ui_type" in serial,
                 "serial bridge must retain the ui.type text executor")
-    ui_type_body = function_body(serial, "void exec_ui_type(")
+    ui_type_body = function_body(serial, "dispatch_error exec_ui_type(")
     require_all(failures, ui_type_body is not None and
                 "inject_text_segmented" in ui_type_body and "inject_enter" in ui_type_body,
                 "ui.type must still submit battery commands through the keyboard path")
+    require_all(failures, "dispatch_error::none" in ui_type_body and
+                "dispatch_error::fenced" in ui_type_body and
+                "dispatch_error::internal" in ui_type_body,
+                "ui.type must retain the typed dispatch_error result")
     for command in ("battery protection on", "battery protection off",
                     "battery protection status"):
         require_all(failures, command in serial_test,

@@ -189,6 +189,38 @@ void test_retry_does_not_duplicate_or_exceed_capacity()
     CHECK(dispatch.pending() <= event_dispatch::queue_capacity);
 }
 
+void test_admission_result_distinguishes_accepted_from_rejected()
+{
+    event_dispatch dispatch;
+    CHECK(dispatch.admit_got_ip({1}, config(1, "unavailable", "pw")) == admission_result::unavailable);
+    CHECK(dispatch.initialize());
+    dispatch.on_connected(10, "first");
+    CHECK(dispatch.admit_got_ip({1}, config(9, "stale", "pw")) == admission_result::stale);
+    CHECK(dispatch.admit_got_ip({1}, config(10, "first", "pw")) == admission_result::accepted);
+    CHECK(dispatch.admit_got_ip({1}, config(10, "first", "pw")) == admission_result::duplicate);
+
+    for (std::size_t n = 1; n < event_dispatch::queue_capacity; ++n) {
+        char ssid[16];
+        std::snprintf(ssid, sizeof(ssid), "full-%zu", n);
+        dispatch.on_connected(10 + n, ssid);
+        CHECK(dispatch.admit_got_ip({static_cast<std::uint32_t>(n)}, config(10 + n, ssid, "pw")) ==
+              admission_result::accepted);
+    }
+    CHECK(dispatch.pending() == event_dispatch::queue_capacity);
+    dispatch.on_connected(10 + event_dispatch::queue_capacity, "overflow");
+    CHECK(dispatch.admit_got_ip({2}, config(10 + event_dispatch::queue_capacity, "overflow", "pw")) ==
+          admission_result::full);
+    CHECK(dispatch.pending() == event_dispatch::queue_capacity);
+    const action first = dispatch.drain_one();
+    CHECK(first.kind == action_kind::persist);
+    CHECK(first.snapshot.token == 10);
+    CHECK(dispatch.acknowledge(first));
+    CHECK(dispatch.pending() == event_dispatch::queue_capacity - 1);
+    CHECK(dispatch.admit_got_ip({2}, config(10 + event_dispatch::queue_capacity, "overflow", "pw")) ==
+          admission_result::accepted);
+    CHECK(dispatch.pending() == event_dispatch::queue_capacity);
+}
+
 void test_connected_generation_and_lost_ip_use_token_not_mutable_ssid()
 {
     event_dispatch dispatch;
@@ -274,6 +306,7 @@ int main()
     test_initialization_is_idempotent();
     test_snapshot_inputs_are_bounded_and_null_safe();
     test_retry_does_not_duplicate_or_exceed_capacity();
+    test_admission_result_distinguishes_accepted_from_rejected();
     test_connected_generation_and_lost_ip_use_token_not_mutable_ssid();
     test_acknowledge_removes_secret_snapshot_from_delivery_contract();
     test_disconnect_rolls_back_unacknowledged_secret_snapshot();

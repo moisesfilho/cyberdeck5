@@ -38,6 +38,8 @@ import re
 ROOT = Path(__file__).resolve().parents[3]
 BRIDGE_CPP = ROOT / "components/cyberdeck/src/apps/serial/cyberdeck_serial_bridge.cpp"
 BRIDGE_H = ROOT / "components/cyberdeck/include/apps/serial/cyberdeck_serial_bridge.h"
+CLICK_INJECTOR = (ROOT / "components/cyberdeck/src/platform/display/"
+                  "cyberdeck_serial_click_injector.cpp")
 CLI = ROOT / "tools/cyberdeck_cli.py"
 MAKEFILE = ROOT / "tests/host/keymap/Makefile"
 CODEMAP = ROOT / "code-map.md"
@@ -49,9 +51,12 @@ ALLOWED = ("ping", "ui.echo", "sys.info", "sys.safe_mode.clear", "wifi.status",
            "screen.wake")
 
 # Chamadas que so podem ocorrer DEPOIS do guard (ordem no corpo real).
-UI_SIDE_EFFECTS = ("find_click_at(", "find_clickable_by_text(", "lv_async_call(",
-                    "exec_ui_type(", "exec_ui_clear()", "inject_escape()", "dump_obj(",
-                   "exec_term_dump(", "exec_screen_shot(", "exec_screen_dump(")
+# `find_click_at`/`find_clickable_by_text`/`lv_async_call` moved to the
+# platform/display click injector; the bridge schedules via the typed
+# `click_at`/`tap_target` seam, which must also stay behind the guard.
+UI_SIDE_EFFECTS = ("click_at(", "tap_target(", "exec_ui_type(", "exec_ui_clear()",
+                   "inject_escape()", "dump_obj(", "exec_term_dump(",
+                   "exec_screen_shot(", "exec_screen_dump(")
 
 
 def require(cond, msg):
@@ -100,6 +105,7 @@ def main():
         require(path.exists(), "artefato obrigatorio ausente: %s" % path)
     bridge = BRIDGE_CPP.read_text(encoding="utf-8", errors="ignore")
     header = BRIDGE_H.read_text(encoding="utf-8", errors="ignore")
+    click_injector = CLICK_INJECTOR.read_text(encoding="utf-8", errors="ignore")
     cli = CLI.read_text(encoding="utf-8", errors="ignore")
     mk = MAKEFILE.read_text(encoding="utf-8", errors="ignore")
     codemap = CODEMAP.read_text(encoding="utf-8", errors="ignore")
@@ -126,8 +132,8 @@ def main():
     require("return d;" in guard_body,
             "o guard deve retornar antes de qualquer efeito colateral")
     for token in ("screen_off_turn_on(", "exec_ui_type(", "exec_ui_clear()", "inject_escape()",
-                  "dump_obj(", "exec_term_dump(", "exec_screen_dump(",
-                  "exec_screen_shot(", "lv_async_call("):
+                  "click_at(", "tap_target(", "dump_obj(", "exec_term_dump(",
+                  "exec_screen_dump(", "exec_screen_shot(", "lv_async_call("):
         require(token not in guard_body,
                 "o guard nao pode executar %s antes de recusar" % token)
     for token in UI_SIDE_EFFECTS:
@@ -135,6 +141,21 @@ def main():
         require(at >= 0, "device_exec deve manter %s" % token)
         require(guard_at < at,
                 "guard deve preceder %s no corpo de device_exec" % token)
+
+    # The LVGL hit-test/async ownership moved to the platform/display injector;
+    # the serial bridge may only schedule the typed seam after the screen guard.
+    require(CLICK_INJECTOR.exists(), "injector de clique ausente: %s" % CLICK_INJECTOR)
+    for token in ("find_click_at(", "find_clickable_by_text(", "lv_async_call(",
+                  "click_at(", "tap_target("):
+        require(token in click_injector,
+                "o injector de clique deve manter %s" % token)
+    for token in ("find_click_at(", "find_clickable_by_text(", "lv_async_call("):
+        require(token not in bridge,
+                "o bridge serial nao pode reter ownership LVGL (%s)" % token)
+    require("cyberdeck_display_click::click_at(" in device_exec,
+            "ui.click deve agendar pelo seam tipado cyberdeck_display_click::click_at")
+    require("cyberdeck_display_click::tap_target(" in device_exec,
+            "ui.tap deve agendar pelo seam tipado cyberdeck_display_click::tap_target")
 
     # =================================================================
     # TEST-SCREEN-GUARD-011

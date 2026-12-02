@@ -618,6 +618,119 @@ def main():
     require("has_recoverable_error_ = false;" in method_body("stop"),
             "NEG-IMGF-RNAV-19: stop() clears the pending recoverable error")
 
+    # NEG-OWNER-IMG-01/02 (REQ-PORTAL-06/AC-06/09): the persistent worker must
+    # take the global READ lease before any path/DIR/FD/decode and keep it until
+    # the last descriptor is closed; a closing gate refuses without path I/O and
+    # cancels the worker.  The application TU is FreeRTOS-bound, so this wiring
+    # is pinned as text; the coordinator primitive itself is executed by
+    # test_sd_io_coordinator.
+    require('#include "platform/storage/cyberdeck_sd_io_coordinator.h"' in app_source,
+            "the image application must include the global SD coordinator")
+    owner_body = method_body("run_job")
+    lease_position = owner_body.find("cyberdeck_sd_io::acquire_global(cyberdeck_sd_io::access::read)")
+    require(lease_position >= 0, "run_job() must acquire the global READ lease")
+    for fs_operation in ("list_images(", "open_readonly_stream(", "decode_descriptor("):
+        position = owner_body.find(fs_operation)
+        require(position >= 0, f"run_job() must keep {fs_operation}")
+        require(position > lease_position,
+                f"NEG-OWNER-IMG-01: {fs_operation} must run after the global READ lease")
+    refused = owner_body[lease_position:owner_body.find("decode_ops ops", lease_position)]
+    require("cancel_.store(true" in refused,
+            "NEG-OWNER-IMG-02: a closed gate must cancel the persistent worker")
+    require("return;" in refused and "fail(" not in refused and "publish(" not in refused and
+            "list_images(" not in refused and "open_readonly_stream(" not in refused,
+            "NEG-OWNER-IMG-02: a closed gate must return without path I/O, failure or publish")
+    require(".release()" not in owner_body,
+            "the READ lease must live until the function returns (no early release)")
+    require(owner_body.find("close(descriptor)") > lease_position,
+            "the READ lease must outlive the file descriptor close")
+    for method in ("start", "execute"):
+        body = method_body(method)
+        for fs_operation in ("list_images(", "open_readonly_stream(", "opendir(", "open(", "readdir(",
+                             "decode_descriptor("):
+            require(fs_operation not in body,
+                    f"TEST-IMG-APP-05/NEG-OWNER-IMG-01: {method}() must not perform filesystem I/O")
+    require("bsp_display_lock" not in app_source and "lv_" not in app_source,
+            "the image worker/app must not take the LVGL/display lock or call LVGL")
+    stop_body = method_body("stop")
+    require("vTaskDelete" not in stop_body,
+            "stop() must not force-delete the worker; the worker self-deletes")
+    stop_wait = stop_body.find("xSemaphoreTake(done_")
+    stop_cleanup = stop_body.find("vSemaphoreDelete(wake_)")
+    require(stop_wait >= 0 and stop_cleanup > stop_wait,
+            "stop() must join before deleting wake resources")
+    require(stop_body.find("return false", stop_wait) < stop_cleanup,
+            "stop() timeout must retain resources and return false before cleanup")
+
+    # Only the image worker may call the listing helper in production; any new
+    # caller must take the global READ lease itself.
+    for source_path in list((ROOT / "components").rglob("*.cpp")) + list((ROOT / "main").rglob("*.cpp")):
+        text = source_path.read_text(encoding="utf-8", errors="ignore")
+        if "list_images(" in text and source_path.name != "cyberdeck_image_list.cpp":
+            require(source_path.name == "cyberdeck_image_app.cpp",
+                    f"unexpected production list_images() caller {source_path.name} without an explicit image lease")
+
+    quiesce_body = method_body("quiesce")
+    require("bool quiesce();" in app_header, "the internal orchestrator hook quiesce() must be declared")
+    require("stop()" in quiesce_body,
+            "quiesce() must reuse the existing bounded stop() join")
+    require("vTaskDelete" not in quiesce_body,
+            "quiesce() must never force-delete the worker task")
+    require("k_worker_join_budget_ms = 200" in app_source,
+            "the quiesce/stop join budget stays bounded at 200 ms")
+
+    # NEG-OWNER-IMG-02 (close failure): a descriptor whose close() failed may
+    # still be open, so the ownership must fail closed for the whole boot.
+    require("static std::atomic<bool> s_image_owner_unsafe{false};" in app_source,
+            "a sticky owner-unsafe flag must exist")
+    close_error = owner_body.find("const int close_error = close(descriptor);")
+    require(close_error >= 0,
+            "run_job() must capture the close() result instead of discarding it")
+    close_branch = owner_body[close_error:owner_body.find("if (result.state == decode_status::cancelled)",
+                                                          close_error)]
+    require("s_image_owner_unsafe.store(true" in close_branch,
+            "NEG-OWNER-IMG-02: a failed close must set the sticky owner-unsafe flag")
+    require("release_decoded(decoded, ops);" in close_branch,
+            "decoded pixels must be freed when the close fails")
+    require("fail(value," in close_branch, "the close failure must keep the normal error output")
+    require("publish(" not in close_branch,
+            "no image may be published when the close state is uncertain")
+    require(owner_body.count("close(descriptor)") == 1,
+            "the failed close must not be retried blindly")
+    require("s_image_owner_unsafe.store(false" not in app_source,
+            "the owner-unsafe flag must never be cleared without a reboot")
+    quiesce_body = method_body("quiesce")
+    require("stop()" in quiesce_body and "s_image_owner_unsafe.load" in quiesce_body,
+            "quiesce() must deny the handoff while the sticky owner-unsafe flag is set")
+
+    # NEG-OWNER-IMG-02 (listing close uncertainty): closedir()/close() failures
+    # inside the scan must reach the sticky owner-unsafe flag before the READ
+    # lease is released, instead of collapsing into "skip".
+    list_header = LIST_HEADER.read_text(encoding="utf-8")
+    for field in ("probe_regular_file", "uncertain_close_context", "uncertain_close"):
+        require(field in list_header,
+                f"the listing seam must expose {field} for close uncertainty")
+    require("shell_probe_regular_file" in list_source and
+            "ops.probe_regular_file" in list_source,
+            "the production listing must use the uncertainty-aware file probe")
+    require("report_uncertain_close(ops);" in list_source and
+            "if (ops.close_directory(ops.context, stream) != 0)" in list_source,
+            "a failed closedir must report close uncertainty")
+    probe_uncertain = list_source.find("if (regular < 0)")
+    require(probe_uncertain >= 0 and list_source.find("report_uncertain_close(ops);", probe_uncertain) > probe_uncertain,
+            "a probe close failure must report close uncertainty")
+    require("scan.uncertain_close" in app_source and
+            "s_image_owner_unsafe.store(true" in app_source,
+            "the application must map listing close uncertainty to the sticky owner-unsafe flag")
+    require(owner_body.find("scan.uncertain_close") > lease_position,
+            "the uncertainty channel is configured while the READ lease is held")
+    require("scan.uncertain_close" in owner_body and "list_images(" in owner_body,
+            "the listing scan must carry the uncertainty channel")
+    require("listing_ops scan = default_listing_ops();" in owner_body,
+            "the app must use the production listing ops with the uncertainty probe")
+    require("scan.probe_regular_file" not in owner_body and "scan.is_regular_file" not in owner_body,
+            "the app must not clear the production probe and fall back to invisible is_regular_file")
+
     # TEST-IMG-APP-06: versioning rules from AGENTS.md.
     version_text = VERSION.read_text(encoding="utf-8").strip()
     require(re.fullmatch(r"\d+\.\d+\.\d+", version_text) is not None,

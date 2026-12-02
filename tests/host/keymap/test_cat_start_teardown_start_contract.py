@@ -13,6 +13,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
 WORKER = ROOT / "components/cyberdeck/src/apps/shell/cyberdeck_cat_worker.cpp"
+HEADER = ROOT / "components/cyberdeck/include/apps/shell/cyberdeck_cat_worker.h"
 
 
 def require(condition: bool, message: str) -> None:
@@ -47,6 +48,27 @@ def main() -> int:
     teardown = body(source, "static bool stop_cat_worker")
     worker = body(source, "void cat_worker_task")
     delivery = body(source, "void deliver_cat_result")
+    pause = body(source, "bool cyberdeck_cat_worker_pause_for_portal(")
+    resume = body(source, "bool cyberdeck_cat_worker_resume_after_portal()")
+    enqueue = body(source, "bool cyberdeck_cat_worker_enqueue(")
+    header = HEADER.read_text(encoding="utf-8")
+
+    require("cyberdeck_cat_worker_pause_for_portal(unsigned timeout_ms)" in header and
+            "cyberdeck_cat_worker_resume_after_portal()" in header,
+            "portal-only reversible pause must be declared")
+    before(pause, "s_portal_paused.store(true", "stop_cat_worker(timeout_ms)",
+           "pause must fence new cat work before joining")
+    require("s_shutdown.store(true" not in pause,
+            "portal pause must not set the permanent poweroff fence")
+    require("s_portal_paused.load" in start and "s_portal_paused.load" in enqueue and
+            enqueue.count("s_portal_paused.load") >= 2,
+            "start and both enqueue checks must reject a paused portal")
+    for guard in ("s_portal_paused.load", "s_shutdown.load",
+                  "global_normal_access_ready()", "s_task == nullptr",
+                  "s_queue == nullptr", "s_callback == nullptr"):
+        require(guard in resume, f"resume must verify {guard}")
+    require(source.count("s_portal_paused.store(false") == 2,
+            "only the guarded resume branches may lift the cat portal fence")
 
     # Each generation must consume a stale binary-semaphore token before its
     # task can be created; otherwise start-teardown-start can join immediately.

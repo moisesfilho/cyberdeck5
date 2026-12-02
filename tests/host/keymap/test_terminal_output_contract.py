@@ -109,12 +109,16 @@ def main() -> int:
     # REQ-1/AC-1: output is handed to the bounded model verbatim.  The UI seam
     # must not manufacture a separator, truncate a prefix, or retain a second
     # output buffer whose contents could diverge from term.dump.
-    assert "if (!data || !len) return;" in append
+    # Formatting-only: the guard is split across two lines in the current UI;
+    # normalise whitespace and keep a nonempty diagnostic on the bare assert.
+    assert "if (!data || !len) return;" in " ".join(append.split()), \
+        "append_output must drop null/empty input before touching the scrollback"
     assert "s_scrollback.append(data, len);" in append
     assert "s_output.append" not in append
     assert "s_output.push_back" not in append
     assert "s_terminal_output_dirty = true;" in append
-    assert "if (repaint) render_terminal();" in append
+    assert "if (repaint) render_terminal();" in " ".join(append.split()), \
+        "append_output must render only when repaint is requested"
     assert process.count("render_terminal();") == 1
 
     # The SSH queue element is reclaimed by value on the LVGL timer.  A large
@@ -139,9 +143,11 @@ def main() -> int:
     assert not re.search(r"\[\s*\d+\s*\]\s*\{?\}?\s*;", ssh_ui_event)
     assert "ssh_ui_event s_ssh_event_slot;" in source
     assert "xQueueReceive(s_ssh_event_queue, &s_ssh_event_slot, 0)" in ssh_events
-    assert "if (s_ssh_event_slot.generation != s_ssh_expected_generation) continue;" in ssh_events
+    assert "if (s_ssh_event_slot.generation != s_ssh_expected_generation) continue;" in " ".join(ssh_events.split()), \
+        "stale-generation events must be skipped before the gap guard"
     assert "ssh_ui_event event{}" not in ssh_events
-    assert "if (s_terminal_output_dirty) render_terminal();" in process
+    assert "if (s_terminal_output_dirty) render_terminal();" in " ".join(process.split()), \
+        "process_terminal_output must render only dirty output"
     assert "lv_timer_create(process_terminal_output, 100, nullptr);" in init
 
     # T-BOUND-01/02, REQ-2/AC-2.  Bounded retention is now the model's
@@ -385,8 +391,9 @@ def main() -> int:
     assert ssh_state_callback.count("event.discard_epoch = current_ssh_discard_epoch();") == 2
     # T-GAP-03: the stale-generation filter runs BEFORE the gap guard, so a
     # stale event can neither reach the scrollback nor consume the epoch.
-    skip = ssh_events.index("if (s_ssh_event_slot.generation != s_ssh_expected_generation) continue;")
-    guard = ssh_events.index("if (s_ssh_event_slot.discard_epoch > s_ssh_applied_discard_epoch) {")
+    ssh_events_flat = " ".join(ssh_events.split())
+    skip = ssh_events_flat.index("if (s_ssh_event_slot.generation != s_ssh_expected_generation) continue;")
+    guard = ssh_events_flat.index("if (s_ssh_event_slot.discard_epoch > s_ssh_applied_discard_epoch) {")
     assert skip < guard
     assert "reset_ssh_output_filter();" in ssh_events
     assert "s_ssh_applied_discard_epoch = s_ssh_event_slot.discard_epoch;" in ssh_events
@@ -396,7 +403,7 @@ def main() -> int:
     # resync_after_gap() does and what keeps `34m` off the screen.  The budget
     # is a header constant, so pinning it here pins the device build too.
     assert ssh_events.count("s_ssh_output_filter.resync_after_gap();") == 1
-    assert guard < ssh_events.index("s_ssh_output_filter.resync_after_gap();")
+    assert guard < ssh_events_flat.index("s_ssh_output_filter.resync_after_gap();")
     assert "void resync_after_gap();" in filter_implementation
     assert "static constexpr unsigned char k_gap_parameter_limit = 16;" in filter_implementation
     filter_filter_source = FILTER_SRC.read_text(encoding="utf-8")
@@ -425,7 +432,8 @@ def main() -> int:
     # real filter and composer, so the guard above is not the only evidence.
     gap_behavior = ROOT / "tests/host/keymap/test_ssh_output_gap.py"
     gap_source = gap_behavior.read_text(encoding="utf-8")
-    for scenario in ("req01_ansi_prompt_is_lossless",
+    for scenario in ("req00_closed_ingress_does_not_drain_the_queue",
+                     "req01_ansi_prompt_is_lossless",
                      "req02_gap_discards_the_uncertain_ansi_tail",
                      "req02_gap_discards_the_bounded_parameter_tail",
                      "req02_repeated_gaps_rearm_the_tail_discard",

@@ -67,10 +67,9 @@ constexpr std::size_t k_upload_size_digits = 20;
 
 /* Capacidade da mensagem calculada a partir dos campos reais:
  * domain \n nonce \n method \n uri \n name \n size \n digest + NUL. */
-constexpr std::size_t k_upload_message_bytes =
-    (sizeof(k_upload_domain) - 1) + 1 + k_nonce_hex_chars + 1 +
-    (sizeof(k_upload_method) - 1) + 1 + (sizeof(k_upload_uri) - 1) + 1 +
-    k_upload_name_capacity + 1 + k_upload_size_digits + 1 + k_mac_hex_chars;
+constexpr std::size_t k_upload_message_bytes = (sizeof(k_upload_domain) - 1) + 1 + k_nonce_hex_chars + 1 +
+                                               (sizeof(k_upload_method) - 1) + 1 + (sizeof(k_upload_uri) - 1) + 1 +
+                                               k_upload_name_capacity + 1 + k_upload_size_digits + 1 + k_mac_hex_chars;
 constexpr std::size_t k_max_upload_message_bytes = k_upload_message_bytes + 1;
 static_assert(k_upload_name_capacity >= 5, "the upload name capacity must allow a shortest .bmp");
 static_assert(k_upload_message_bytes > 27 + k_nonce_hex_chars + 4 + 15 + 5 + 20 + k_mac_hex_chars,
@@ -107,6 +106,8 @@ enum class error {
     storage_unavailable,
     io_error,
     internal,
+    /* D1 HTTP: ingresso remoto negado pelo fence de input (409). */
+    fenced,
 };
 
 const char *error_code(error value);
@@ -122,12 +123,13 @@ bool constant_time_equal(const std::uint8_t *a, const std::uint8_t *b, std::size
 class nonce_store {
   public:
     void reset();
-    bool issue(const std::uint8_t *random, std::size_t length, std::int64_t now_us, char *hex,
-               std::size_t capacity);
+    bool issue(const std::uint8_t *random, std::size_t length, std::int64_t now_us, char *hex, std::size_t capacity);
     /* Nao consome: valida o nonce pendente e sinaliza expiracao. */
     bool pending(const char *hex, std::int64_t now_us, bool *expired) const;
     bool consume(const char *hex, std::int64_t now_us);
-    bool outstanding() const { return valid_; }
+    bool outstanding() const {
+        return valid_;
+    }
 
   private:
     std::uint8_t value_[k_nonce_bytes]{};
@@ -137,18 +139,17 @@ class nonce_store {
 
 /* Injetadas: a producao usa mbedtls; o host injeta a mesma primitiva testada. */
 using digest_fn = bool (*)(const std::uint8_t *data, std::size_t length, std::uint8_t *out);
-using mac_fn = bool (*)(const std::uint8_t *key, std::size_t key_length, const std::uint8_t *data,
-                        std::size_t length, std::uint8_t *out);
+using mac_fn = bool (*)(const std::uint8_t *key, std::size_t key_length, const std::uint8_t *data, std::size_t length,
+                        std::uint8_t *out);
 
-bool build_message(const char *nonce_hex, const char *method, const char *uri,
-                   const char *body_digest_hex, char *out, std::size_t capacity);
+bool build_message(const char *nonce_hex, const char *method, const char *uri, const char *body_digest_hex, char *out,
+                   std::size_t capacity);
 
 /* Mensagem do upload: dominio fixo + metodo + URI + nome do alvo + tamanho
  * declarado + digest. `name` precisa ser exatamente o basename validado que
  * sera publicado. `out` precisa comportar `k_max_upload_message_bytes`. */
-bool build_upload_message(const char *nonce_hex, const char *method, const char *uri,
-                          const char *name, std::uint64_t declared_size,
-                          const char *body_digest_hex, char *out, std::size_t capacity);
+bool build_upload_message(const char *nonce_hex, const char *method, const char *uri, const char *name,
+                          std::uint64_t declared_size, const char *body_digest_hex, char *out, std::size_t capacity);
 
 /*
  * Verifica o nonce pendente, o digest do corpo e o MAC; consome o nonce somente
@@ -156,10 +157,9 @@ bool build_upload_message(const char *nonce_hex, const char *method, const char 
  * chave nao pode negar o desafio do operador), mas uma requisicao autenticada
  * sempre o consome, mesmo que o despacho falhe depois.
  */
-error verify(nonce_store &store, const std::uint8_t *key, std::size_t key_length,
-             const char *nonce_hex, const char *mac_hex, const char *method, const char *uri,
-             const std::uint8_t *body, std::size_t body_length, std::int64_t now_us,
-             digest_fn digest, mac_fn mac);
+error verify(nonce_store &store, const std::uint8_t *key, std::size_t key_length, const char *nonce_hex,
+             const char *mac_hex, const char *method, const char *uri, const std::uint8_t *body,
+             std::size_t body_length, std::int64_t now_us, digest_fn digest, mac_fn mac);
 
 /*
  * Verificacao do upload. O digest do corpo e informado pelo cliente (hex
@@ -169,9 +169,8 @@ error verify(nonce_store &store, const std::uint8_t *key, std::size_t key_length
  * o nome invalida o MAC. As mesmas regras de nonce valem aqui: MAC invalido nao
  * queima o desafio e um MAC valido sempre o consome.
  */
-error verify_upload(nonce_store &store, const std::uint8_t *key, std::size_t key_length,
-                    const char *nonce_hex, const char *mac_hex, const char *name,
-                    std::uint64_t declared_size, const char *body_digest_hex,
+error verify_upload(nonce_store &store, const std::uint8_t *key, std::size_t key_length, const char *nonce_hex,
+                    const char *mac_hex, const char *name, std::uint64_t declared_size, const char *body_digest_hex,
                     std::int64_t now_us, mac_fn mac);
 
 bool valid_utf8(const char *text, std::size_t length);
@@ -185,7 +184,6 @@ error plan_text(char *text, std::size_t length, std::size_t *normalized_length, 
 
 std::size_t json_escape(const char *text, std::size_t length, char *out, std::size_t capacity);
 
-bool format_terminal_json(char *out, std::size_t capacity, const char *text, std::size_t length,
-                          bool truncated);
+bool format_terminal_json(char *out, std::size_t capacity, const char *text, std::size_t length, bool truncated);
 
 } // namespace cyberdeck_control

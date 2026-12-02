@@ -14,6 +14,11 @@ esp_err_t event_log_init(void);
 
 /* Permanently fences new operations and drains admitted callers and workers. */
 esp_err_t event_log_quiesce(uint32_t timeout_ms);
+/* Reversible portal pause: close both SD-backed writers and wait for their
+ * acknowledgement before granting exclusive SD access. Resume only after
+ * portal HTTP stops and the normal SD gate has reopened. */
+esp_err_t event_log_portal_pause(uint32_t timeout_ms);
+esp_err_t event_log_portal_resume(uint32_t timeout_ms);
 /* Adds a structured event without going through ESP_LOG. */
 void event_log_write(char level, const char *tag, const char *message);
 

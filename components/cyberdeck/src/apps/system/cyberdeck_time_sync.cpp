@@ -27,6 +27,14 @@ constexpr uint32_t kTaskStackBytes = 16384;
 constexpr uint64_t kNoConnectionToken = UINT64_MAX;
 constexpr uint8_t kMaxAttemptsPerToken = 3;
 
+/* ACK do owner: o manager real devolve ESP_ERR_NOT_FOUND quando o listener ja
+ * nao esta registrado (o add nunca ocorreu ou um ACK anterior ja removeu).
+ * Para o rollback/retry do time_sync isso e sucesso IDEMPOTENTE; timeout,
+ * reentrante e invalido continuam sendo falha e exigem retencao. */
+bool remove_acked(esp_err_t result) {
+    return result == ESP_OK || result == ESP_ERR_NOT_FOUND;
+}
+
 struct response_buffer {
     char data[kBodyLimit + 1]{};
     size_t length = 0;
@@ -44,7 +52,62 @@ struct context {
     std::atomic<uint64_t> requested_token{kNoConnectionToken};
     std::atomic<uint64_t> completed_token{kNoConnectionToken};
     std::atomic<bool> started{false};
+    /* Stop iniciado (remocao ACK/join pendente): start recusa ate o join/retry. */
+    std::atomic<bool> stopping{false};
+    /* Fases sob mutex + geracao/ownership (start x stop concorrentes). */
+    std::atomic<uint8_t> phase{0}; /* 0 stopped, 1 starting, 2 running, 3 stopping */
+    std::atomic<uint64_t> generation{0};
+    SemaphoreHandle_t mutex{nullptr};
+    SemaphoreHandle_t start_done{nullptr};
+    /* Init unica dos dois handles: 0 idle, 1 busy, 2 ready.  Os handles acima
+     * so sao publicados (release) depois que o PAR valido existe; quem le os
+     * handles passou por um acquire de init_phase == 2 (ou por `started`). */
+    std::atomic<uint8_t> init_phase{0};
+    /* Dono exclusivo do cleanup do stop; impede dois stops simultaneos. */
+    std::atomic<bool> cleanup_owner{false};
 };
+
+/* Init UNICA e bounded dos semaforos de ciclo de vida.  Um unico inicializador
+ * (CAS idle->busy) cria os DOIS handles e so entao publica o par (release);
+ * concorrentes esperam bounded (nunca criam um segundo par).  Falha de criacao
+ * limpa APENAS os handles locais e volta para idle, permitindo retry. */
+constexpr uint8_t kInitIdle = 0;
+constexpr uint8_t kInitBusy = 1;
+constexpr uint8_t kInitReady = 2;
+constexpr uint32_t kLazyInitWaitMs = 1000;
+
+esp_err_t ensure_lifecycle_locks(context &ctx) {
+    const TickType_t wait_started = xTaskGetTickCount();
+    for (;;) {
+        const uint8_t phase = ctx.init_phase.load(std::memory_order_acquire);
+        if (phase == kInitReady)
+            return ESP_OK;
+        if (phase == kInitIdle) {
+            uint8_t expected = kInitIdle;
+            if (!ctx.init_phase.compare_exchange_strong(expected, kInitBusy, std::memory_order_acq_rel))
+                continue; /* perdeu a corrida: espera o inicializador */
+            SemaphoreHandle_t mutex = xSemaphoreCreateMutex();
+            SemaphoreHandle_t start_done = mutex != nullptr ? xSemaphoreCreateBinary() : nullptr;
+            if (mutex == nullptr || start_done == nullptr) {
+                /* Nunca publica um par parcial: limpa so o que criamos aqui. */
+                if (start_done != nullptr)
+                    vSemaphoreDelete(start_done);
+                if (mutex != nullptr)
+                    vSemaphoreDelete(mutex);
+                ctx.init_phase.store(kInitIdle, std::memory_order_release);
+                return ESP_ERR_NO_MEM;
+            }
+            ctx.mutex = mutex;
+            ctx.start_done = start_done;
+            ctx.init_phase.store(kInitReady, std::memory_order_release);
+            return ESP_OK;
+        }
+        /* kInitBusy: espera bounded (fail-closed) pelo dono da inicializacao. */
+        if ((xTaskGetTickCount() - wait_started) >= pdMS_TO_TICKS(kLazyInitWaitMs))
+            return ESP_ERR_TIMEOUT;
+        vTaskDelay(pdMS_TO_TICKS(1));
+    }
+}
 
 context &state() {
     static context value;
@@ -311,19 +374,87 @@ void sync_task(void *) {
 
 extern "C" esp_err_t cyberdeck_time_sync_start(void) {
     context &ctx = state();
-    bool expected = false;
-    if (!ctx.started.compare_exchange_strong(expected, true, std::memory_order_acq_rel))
+    /* Init unica dos semaforos de ciclo de vida: um par por processo, sem
+     * double-create/leak e com espera bounded entre inicializadores. */
+    const esp_err_t locks = ensure_lifecycle_locks(ctx);
+    if (locks != ESP_OK)
+        return locks;
+    /* (a) Drena o ACK residual de uma geracao anterior ANTES de entrar em nova
+     * fase; sem isso um stop aguardando start_done adota `starting` por engano. */
+    while (xSemaphoreTake(ctx.start_done, 0) == pdTRUE) {
+    }
+    if (xSemaphoreTake(ctx.mutex, pdMS_TO_TICKS(kLifecycleTimeoutMs)) != pdTRUE)
+        return ESP_ERR_TIMEOUT;
+    const uint8_t phase = ctx.phase.load(std::memory_order_acquire);
+    if (phase == 2) { /* running */
+        xSemaphoreGive(ctx.mutex);
         return ESP_OK;
+    }
+    if (phase != 0) { /* starting/stopping: nunca OK/segundo task */
+        xSemaphoreGive(ctx.mutex);
+        return ESP_ERR_INVALID_STATE;
+    }
+    const uint64_t generation = ctx.generation.fetch_add(1, std::memory_order_acq_rel) + 1;
+    ctx.phase.store(1, std::memory_order_release);
+    ctx.started.store(true, std::memory_order_release);
+    ctx.stopping.store(false, std::memory_order_release);
+    xSemaphoreGive(ctx.mutex);
+
+    const auto start_rollback = [&](esp_err_t failure) -> esp_err_t {
+        /* Cleanup local SEM o mutex durante remove/wake/join; so o estado final
+         * e publicado sob o mutex.  Nunca deixa callback/task com started=false
+         * nem reporta OK: a remocao do callback vem ANTES de tocar no contexto
+         * e, se ela falhar, tudo e retido em `stopping` para o retry do stop. */
+        const esp_err_t removed = wifi_mgr_remove_state_callback_bounded(wifi_callback, nullptr, kLifecycleTimeoutMs);
+        const bool removable = remove_acked(removed);
+        if (removable) {
+            ctx.ready.store(false, std::memory_order_release);
+            ctx.stop.store(true, std::memory_order_release);
+            if (ctx.wake != nullptr)
+                (void)xSemaphoreGive(ctx.wake);
+        }
+        const bool joined = removable && ctx.quiesced != nullptr &&
+                            xSemaphoreTake(ctx.quiesced, pdMS_TO_TICKS(kLifecycleTimeoutMs)) == pdTRUE;
+        xSemaphoreTake(ctx.mutex, portMAX_DELAY);
+        if (ctx.generation.load(std::memory_order_acquire) == generation) {
+            if (joined) {
+                if (ctx.wake != nullptr)
+                    vSemaphoreDelete(ctx.wake);
+                if (ctx.quiesced != nullptr)
+                    vSemaphoreDelete(ctx.quiesced);
+                ctx.wake = nullptr;
+                ctx.quiesced = nullptr;
+                ctx.task = nullptr;
+                ctx.started.store(false, std::memory_order_release);
+                ctx.phase.store(0, std::memory_order_release);
+            } else {
+                ctx.phase.store(3, std::memory_order_release); /* stopping */
+                ctx.stopping.store(true, std::memory_order_release);
+            }
+        }
+        xSemaphoreGive(ctx.mutex);
+        (void)xSemaphoreGive(ctx.start_done); /* acorda stop que esperava o start */
+        return ctx.started.load(std::memory_order_acquire) ? ESP_ERR_INVALID_STATE : failure;
+    };
+
     ctx.wake = xSemaphoreCreateBinary();
     ctx.quiesced = xSemaphoreCreateBinary();
     if (ctx.wake == nullptr || ctx.quiesced == nullptr) {
-        if (ctx.wake != nullptr)
+        if (ctx.wake != nullptr) {
             vSemaphoreDelete(ctx.wake);
-        if (ctx.quiesced != nullptr)
+            ctx.wake = nullptr;
+        }
+        if (ctx.quiesced != nullptr) {
             vSemaphoreDelete(ctx.quiesced);
-        ctx.wake = nullptr;
-        ctx.quiesced = nullptr;
-        ctx.started.store(false, std::memory_order_release);
+            ctx.quiesced = nullptr;
+        }
+        xSemaphoreTake(ctx.mutex, portMAX_DELAY);
+        if (ctx.generation.load(std::memory_order_acquire) == generation) {
+            ctx.started.store(false, std::memory_order_release);
+            ctx.phase.store(0, std::memory_order_release);
+        }
+        xSemaphoreGive(ctx.mutex);
+        (void)xSemaphoreGive(ctx.start_done);
         return ESP_ERR_NO_MEM;
     }
     ctx.stop.store(false, std::memory_order_release);
@@ -334,53 +465,167 @@ extern "C" esp_err_t cyberdeck_time_sync_start(void) {
     BaseType_t result =
         xTaskCreateWithCaps(sync_task, "time_sync", kTaskStackBytes, nullptr, 4, &ctx.task, MALLOC_CAP_SPIRAM);
     if (result != pdPASS) {
-        vSemaphoreDelete(ctx.wake);
-        vSemaphoreDelete(ctx.quiesced);
-        ctx.wake = nullptr;
-        ctx.quiesced = nullptr;
-        ctx.started.store(false, std::memory_order_release);
-        return ESP_ERR_NO_MEM;
+        ctx.task = nullptr;
+        return start_rollback(ESP_ERR_NO_MEM);
     }
     if (wifi_mgr_add_state_callback(wifi_callback, nullptr) != ESP_OK) {
-        (void)cyberdeck_time_sync_stop(kLifecycleTimeoutMs);
+        /* (b) Cleanup LOCAL (remove/join bounded): um stop publico durante
+         * phase=starting nao conclui remove/join, entao o dono do rollback e o
+         * proprio start.  Se o cleanup local nao provar o join, a fase fica em
+         * stopping e o stop publico abaixo faz o retry bounded. */
+        const esp_err_t rollback = start_rollback(ESP_ERR_NO_MEM);
+        if (rollback != ESP_ERR_NO_MEM) {
+            const esp_err_t retried = cyberdeck_time_sync_stop(kLifecycleTimeoutMs);
+            if (retried != ESP_OK)
+                return ESP_ERR_INVALID_STATE;
+        }
         return ESP_ERR_NO_MEM;
     }
+    /* (d) Commit linearizado sob o mutex curto: phase/ready/request_for_status
+     * (ultimo uso de ctx.wake, sem bloquear) e SO ENTAO start_done.  Assim um
+     * stop nao libera ctx.wake entre o check e o ACK do start. */
+    xSemaphoreTake(ctx.mutex, portMAX_DELAY);
+    const bool stop_intent =
+        ctx.generation.load(std::memory_order_acquire) != generation || ctx.phase.load(std::memory_order_acquire) == 3;
+    if (stop_intent) {
+        /* O stop venceu a corrida e e o dono exclusivo do cleanup: este start
+         * NAO libera nem junta nada.  Fora do mutex, garante apenas a remocao
+         * bounded do callback que ele proprio registrou (idempotente se o stop
+         * ja removeu) e publica o ACK de conclusao da fase. */
+        xSemaphoreGive(ctx.mutex);
+        (void)wifi_mgr_remove_state_callback_bounded(wifi_callback, nullptr, kLifecycleTimeoutMs);
+        (void)xSemaphoreGive(ctx.start_done);
+        return ESP_ERR_INVALID_STATE;
+    }
+    ctx.phase.store(2, std::memory_order_release);
     ctx.ready.store(ctx.boot_completed.load(std::memory_order_acquire), std::memory_order_release);
     if (ctx.ready.load(std::memory_order_acquire)) {
         wifi_status_t status{};
         if (wifi_mgr_get_status(&status) == ESP_OK)
             request_for_status(status);
     }
+    (void)xSemaphoreGive(ctx.start_done);
+    xSemaphoreGive(ctx.mutex);
     return ESP_OK;
 }
 
 extern "C" esp_err_t cyberdeck_time_sync_stop(uint32_t timeout_ms) {
     context &ctx = state();
+    /* `started` (acquire) e publicado depois da init: sem start valido nao ha
+     * handles para ler e o stop e um no-op idempotente. */
     if (!ctx.started.load(std::memory_order_acquire))
         return ESP_OK;
-    (void)wifi_mgr_remove_state_callback(wifi_callback, nullptr);
+    if (ctx.mutex == nullptr || ctx.start_done == nullptr)
+        return ESP_ERR_INVALID_STATE;
+    const TickType_t started_at = xTaskGetTickCount();
+    const TickType_t budget = pdMS_TO_TICKS(timeout_ms);
+    if (xSemaphoreTake(ctx.mutex, budget) != pdTRUE)
+        return ESP_ERR_TIMEOUT;
+    uint8_t phase = ctx.phase.load(std::memory_order_acquire);
+    if (phase == 0) {
+        ctx.stopping.store(false, std::memory_order_release);
+        xSemaphoreGive(ctx.mutex);
+        return ESP_OK;
+    }
+    if (phase == 1) {
+        /* Start provisionando: espera o ACK bounded sem segurar o mutex; o
+         * start que falha faz o proprio rollback local. */
+        xSemaphoreGive(ctx.mutex);
+        TickType_t elapsed = xTaskGetTickCount() - started_at;
+        const TickType_t left = budget == 0 || elapsed >= budget ? 0 : budget - elapsed;
+        if (xSemaphoreTake(ctx.start_done, left) != pdTRUE)
+            return ESP_ERR_TIMEOUT;
+        if (xSemaphoreTake(ctx.mutex, pdMS_TO_TICKS(kLifecycleTimeoutMs)) != pdTRUE)
+            return ESP_ERR_TIMEOUT;
+        phase = ctx.phase.load(std::memory_order_acquire);
+        if (phase == 0) {
+            ctx.stopping.store(false, std::memory_order_release);
+            xSemaphoreGive(ctx.mutex);
+            return ESP_OK;
+        }
+        if (phase == 1) {
+            xSemaphoreGive(ctx.mutex);
+            return ESP_ERR_TIMEOUT; /* start ainda provisionando: retem tudo */
+        }
+    }
+    if (phase == 3) {
+        /* (c) Fase stopping apos timeout de um stop anterior: RETRY bounded
+         * permitido quando nao ha dono ativo, reusando o join em ctx.quiesced
+         * do caminho normal.  Dois stops simultaneos nunca entram juntos. */
+        if (ctx.cleanup_owner.load(std::memory_order_acquire) || ctx.quiesced == nullptr) {
+            xSemaphoreGive(ctx.mutex);
+            return ESP_ERR_INVALID_STATE;
+        }
+    }
+    if (phase != 2) {
+        if (phase != 3) {
+            xSemaphoreGive(ctx.mutex);
+            return ESP_ERR_INVALID_STATE;
+        }
+    }
+    bool expected_owner = false;
+    if (!ctx.cleanup_owner.compare_exchange_strong(expected_owner, true, std::memory_order_acq_rel)) {
+        xSemaphoreGive(ctx.mutex);
+        return ESP_ERR_INVALID_STATE; /* outro stop ja e o dono exclusivo do cleanup */
+    }
+    /* Intencao de stop publicada sob o mutex; start nunca mais retorna OK. */
+    const uint64_t generation = ctx.generation.load(std::memory_order_acquire);
+    ctx.phase.store(3, std::memory_order_release);
+    ctx.stopping.store(true, std::memory_order_release);
+    xSemaphoreGive(ctx.mutex);
+
+    const auto release_owner = [&ctx]() {
+        xSemaphoreTake(ctx.mutex, portMAX_DELAY);
+        ctx.cleanup_owner.store(false, std::memory_order_release);
+        xSemaphoreGive(ctx.mutex);
+    };
+
+    const esp_err_t removed = wifi_mgr_remove_state_callback_bounded(wifi_callback, nullptr, timeout_ms);
+    if (!remove_acked(removed)) {
+        release_owner();
+        return removed; /* timeout/reentrante: retem callback/contexto/task/wake */
+    }
+    /* OK ou NOT_FOUND (listener ja ausente, ex.: add nunca ocorreu ou um ACK
+     * anterior ja removeu): segue para o join/release como sucesso idempotente. */
     ctx.ready.store(false, std::memory_order_release);
     ctx.stop.store(true, std::memory_order_release);
     if (ctx.wake != nullptr)
         (void)xSemaphoreGive(ctx.wake);
-    if (ctx.quiesced == nullptr || xSemaphoreTake(ctx.quiesced, pdMS_TO_TICKS(timeout_ms)) != pdTRUE)
-        return ESP_ERR_TIMEOUT;
-    ctx.task = nullptr;
-    vSemaphoreDelete(ctx.wake);
-    vSemaphoreDelete(ctx.quiesced);
-    ctx.wake = nullptr;
-    ctx.quiesced = nullptr;
-    ctx.requested.store(false, std::memory_order_release);
-    ctx.requested_token.store(kNoConnectionToken, std::memory_order_release);
-    ctx.completed_token.store(kNoConnectionToken, std::memory_order_release);
-    ctx.started.store(false, std::memory_order_release);
-    return ESP_OK;
+    TickType_t elapsed = xTaskGetTickCount() - started_at;
+    const TickType_t remaining = budget == 0 || elapsed >= budget ? 0 : budget - elapsed;
+    if (ctx.quiesced == nullptr || xSemaphoreTake(ctx.quiesced, remaining) != pdTRUE) {
+        release_owner();
+        return ESP_ERR_TIMEOUT; /* task/wake retidos; um novo stop faz o retry */
+    }
+    xSemaphoreTake(ctx.mutex, portMAX_DELAY);
+    bool released = false;
+    if (ctx.generation.load(std::memory_order_acquire) == generation) {
+        ctx.task = nullptr;
+        if (ctx.wake != nullptr)
+            vSemaphoreDelete(ctx.wake);
+        if (ctx.quiesced != nullptr)
+            vSemaphoreDelete(ctx.quiesced);
+        ctx.wake = nullptr;
+        ctx.quiesced = nullptr;
+        ctx.requested.store(false, std::memory_order_release);
+        ctx.requested_token.store(kNoConnectionToken, std::memory_order_release);
+        ctx.completed_token.store(kNoConnectionToken, std::memory_order_release);
+        ctx.started.store(false, std::memory_order_release);
+        ctx.stopping.store(false, std::memory_order_release);
+        ctx.phase.store(0, std::memory_order_release);
+        released = true;
+    }
+    ctx.cleanup_owner.store(false, std::memory_order_release);
+    xSemaphoreGive(ctx.mutex);
+    /* Sucesso so quando o estado voltou a `stopped` sob o mutex. */
+    return released ? ESP_OK : ESP_ERR_INVALID_STATE;
 }
 
 extern "C" void cyberdeck_time_sync_boot_ready(void) {
     context &ctx = state();
     ctx.boot_completed.store(true, std::memory_order_release);
-    if (!ctx.started.load(std::memory_order_acquire))
+    if (!ctx.started.load(std::memory_order_acquire) || ctx.stopping.load(std::memory_order_acquire) ||
+        ctx.phase.load(std::memory_order_acquire) != 2)
         return;
     ctx.ready.store(true, std::memory_order_release);
     wifi_status_t status{};

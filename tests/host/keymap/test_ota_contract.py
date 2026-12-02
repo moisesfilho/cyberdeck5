@@ -102,4 +102,72 @@ assert "const lv_color_t BUTTON = lv_color_hex(0x303030);" in ui
 assert "lv_obj_set_style_bg_color(button, BUTTON, 0);" in modal
 assert "border_color(s_ota_modal" not in ui
 assert modal.index("s_ota_modal = lv_btn_create(s_menu);") < modal.index("flatten_btn_chrome(s_ota_modal);")
+# --- Portal owner (NEG-OWNER-OTA-01..03): fail-closed quiesce -----------------
+ota_header = (ROOT / "components/cyberdeck/include/apps/ota/cyberdeck_ota.h").read_text()
+assert "quiesce_for_portal(unsigned timeout_ms)" in ota_header
+assert "resume_after_portal()" in ota_header
+assert "std::atomic<bool> s_portal_fenced{false};" in firmware
+assert "std::atomic<bool> s_portal_quiesce_verified{false};" in firmware
+assert "std::atomic<bool> s_sticky_fault{false};" in firmware
+assert "std::atomic<unsigned> s_active_handlers{0};" in firmware
+assert "std::atomic<bool> s_reboot_path_active{false};" in firmware
+assert "struct handler_guard" in firmware
+for handler_name in ("esp_err_t challenge(", "esp_err_t status_handler(", "esp_err_t prepare(",
+                     "esp_err_t upload("):
+    body = firmware[firmware.index(handler_name):]
+    body = body[:body.index("\n}")]
+    assert "handler_guard guard;" in body, f"{handler_name} must track in-flight handlers"
+    assert "if (portal_fenced())" in body, f"{handler_name} must fence new admissions"
+    assert body.index("if (portal_fenced())") < body.index("if (!local_peer(req))"), handler_name
+quiesce = firmware[firmware.index("esp_err_t quiesce_for_portal("):]
+quiesce = quiesce[:quiesce.index("\n}")]
+assert "s_portal_fenced.store(true" in quiesce
+assert quiesce.index("s_portal_fenced.store(true") < quiesce.index("httpd_stop(s_http)")
+assert "s_stopping.store" not in quiesce, "quiesce must never cancel an in-flight upload"
+assert "s_phase == phase::receiving" in quiesce and "s_phase == phase::activating" in quiesce
+assert "s_active_handlers.load" in quiesce
+assert "ESP_ERR_TIMEOUT" in quiesce
+assert "s_reboot_path_active.load" in quiesce and "ESP_ERR_INVALID_STATE" in quiesce
+assert "if (error != ESP_OK)" in quiesce and "s_sticky_fault.store(true" in quiesce
+assert "s_http = nullptr" in quiesce
+# Sticky flags never reset; lock order and restart flag ordering are fixed.
+for sticky in ("s_sticky_fault.store(false", "s_reboot_path_active.store(false"):
+    assert sticky not in firmware, f"{sticky} must never clear a sticky flag"
+resume = firmware[firmware.index("esp_err_t resume_after_portal() {"):]
+resume = resume[:resume.index("\n}")]
+assert firmware.count("s_portal_fenced.store(false") == 1
+assert "s_portal_fenced.store(false" in resume
+for guard in ("s_portal_quiesce_verified.load", "s_http != nullptr", "s_sticky_fault.load",
+              "s_reboot_path_active.load", "s_active_handlers.load",
+              "global_normal_access_ready()", "s_phase != phase::idle",
+              "s_phase != phase::failed"):
+    assert guard in resume, f"OTA resume must verify {guard}"
+assert resume.index("s_nonce_deadline = 0") < resume.index("s_portal_fenced.store(false")
+assert "s_portal_quiesce_verified.store(false" in quiesce
+assert "s_portal_quiesce_verified.store(true" in quiesce
+assert quiesce.index("lock(s_mutex)") < quiesce.index("lock(s_http_mutex)"), "quiesce must take s_mutex before s_http_mutex"
+start_body = firmware[firmware.index("esp_err_t start() {"):]
+start_body = start_body[:start_body.index("\n}")]
+assert "if (s_portal_fenced.load" in start_body, "start() must refuse after the OTA portal fence"
+assert "std::lock_guard<std::mutex> http_lock(s_http_mutex);" in start_body
+assert start_body.find("s_portal_fenced.load", start_body.index("http_lock(s_http_mutex)")) > 0, \
+    "start must recheck portal fence under the HTTP mutex"
+assert "s_sticky_fault.load" in start_body
+assert "(void)httpd_stop(s_http);" not in start_body, "partial registration must not ignore httpd_stop failure"
+assert "s_sticky_fault.store(true" in start_body
+stop_body = firmware[firmware.index("esp_err_t stop(unsigned) {"):]
+stop_body = stop_body[:stop_body.index("\n}")]
+assert "s_stopping.store(true)" in stop_body, "normal OFF stop keeps aborting uploads"
+assert "std::lock_guard<std::mutex> http_lock(s_http_mutex);" in stop_body
+activate_task = firmware[firmware.index("void activation_task("):]
+activate_task = activate_task[:activate_task.index("\n}")]
+assert "s_reboot_path_active.store(true" in activate_task and "esp_restart();" in activate_task
+assert activate_task.index("s_reboot_path_active.store(true") < activate_task.index("esp_restart()")
+rollback = firmware[firmware.index("esp_err_t reject_pending_boot("):]
+rollback = rollback[:rollback.index("\n}")]
+assert "s_reboot_path_active.store(true" in rollback and "esp_ota_mark_app_invalid_rollback_and_reboot()" in rollback
+assert rollback.index("s_reboot_path_active.store(true") < rollback.index("esp_ota_mark_app_invalid_rollback_and_reboot()")
+for route in ('"/ota/challenge"', '"/ota/status"', '"/ota/prepare"', '"/ota"'):
+    assert route in firmware
+print("OTA portal owner (quiesce/fence/handler tracking): PASS")
 print("OTA partition/auth/boot/serial/UI/pre-confirm-upload contracts: PASS")

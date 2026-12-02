@@ -24,7 +24,7 @@
 #include "freertos/task.h"
 
 #include "sdkconfig.h"
-#if defined(ESP_PLATFORM)
+#if defined(ESP_PLATFORM) || defined(CYBERDECK_EVENT_LOG_TEST)
 #include "platform/storage/cyberdeck_sd_io_coordinator.h"
 #endif
 
@@ -50,7 +50,7 @@ constexpr TickType_t RETRY_INTERVAL = pdMS_TO_TICKS(5000);
 constexpr size_t TEXT_FILE_LIMIT = 1024U * 1024U;
 constexpr size_t TEXT_ROTATION_COUNT = 7;
 constexpr TickType_t TEXT_MUTEX_TIMEOUT = pdMS_TO_TICKS(100);
-enum class Lifecycle : uint8_t { UNINITIALIZED, INITIALIZING, OPEN, CLOSING, CLOSED };
+enum class Lifecycle : uint8_t { UNINITIALIZED, INITIALIZING, OPEN, PAUSED, CLOSING, CLOSED };
 
 struct __attribute__((packed)) LogRecord {
     uint32_t magic;
@@ -93,6 +93,10 @@ std::atomic<bool> s_stop_requested{false};
 std::atomic<bool> s_binary_failed{false};
 std::atomic<bool> s_log_complete{false};
 std::atomic<bool> s_text_complete{false};
+std::atomic<bool> s_portal_pause_requested{false};
+std::atomic<bool> s_log_paused{false};
+std::atomic<bool> s_text_paused{false};
+std::atomic<bool> s_log_resumed{false};
 StaticSemaphore_t s_quiesce_changed_storage;
 SemaphoreHandle_t s_quiesce_changed = nullptr;
 
@@ -266,10 +270,26 @@ bool ensure_directory(const char *path) {
 }
 
 bool ensure_sd_mounted() {
+#if defined(ESP_PLATFORM) || defined(CYBERDECK_EVENT_LOG_TEST)
+    if (cyberdeck_sd_io::global_fenced())
+        return false;
+#endif
     if (bsp_sdcard_get_handle() != nullptr) {
         return true;
     }
     return bsp_sdcard_mount() == ESP_OK;
+}
+
+/* The text projection is SD-backed: every read path consults the same fence as
+ * the mount/open path so ACTIVE cannot read or stat the log files. */
+bool text_sd_access_fenced() {
+    if (s_portal_pause_requested.load(std::memory_order_acquire))
+        return true;
+#if defined(ESP_PLATFORM) || defined(CYBERDECK_EVENT_LOG_TEST)
+    return cyberdeck_sd_io::global_fenced();
+#else
+    return false;
+#endif
 }
 
 void populate_record(LogRecord *record, char level, const char *tag, const char *message) {
@@ -289,7 +309,7 @@ void wake_log_task() {
 
 void enqueue_record(char level, const char *tag, const char *message) {
     OperationLease lease;
-    if (!lease)
+    if (!lease || s_portal_pause_requested.load(std::memory_order_acquire))
         return;
     if (s_queue == nullptr) {
         return;
@@ -452,6 +472,14 @@ void text_log_task(void *) {
     LogRecord record;
     for (;;) {
         bool received = xQueueReceive(s_text_queue, &record, pdMS_TO_TICKS(50)) == pdTRUE;
+        if (!received && s_portal_pause_requested.load(std::memory_order_acquire) &&
+            s_log_paused.load(std::memory_order_acquire)) {
+            s_text_paused.store(true, std::memory_order_release);
+            if (s_stop_requested.load(std::memory_order_acquire))
+                break;
+            continue;
+        }
+        s_text_paused.store(false, std::memory_order_release);
         // The binary owner can still publish projections while draining.
         if (!received && s_stop_requested.load(std::memory_order_acquire) &&
             (s_task == nullptr || s_log_complete.load(std::memory_order_acquire))) {
@@ -510,11 +538,12 @@ void log_task(void *) {
     LogRecord record{};
 
     for (;;) {
-        if (file == nullptr && xTaskGetTickCount() >= next_retry) {
+        if (file == nullptr && !s_portal_pause_requested.load(std::memory_order_acquire) &&
+            xTaskGetTickCount() >= next_retry) {
             if (!open_log_file(&file, &next_slot, &next_sequence)) {
                 s_binary_failed.store(true, std::memory_order_release);
                 next_retry = xTaskGetTickCount() + RETRY_INTERVAL;
-            }
+            } else s_log_resumed.store(true, std::memory_order_release);
         }
 
         DurableRequest *durable = nullptr;
@@ -556,6 +585,25 @@ void log_task(void *) {
             continue;
         }
 
+        if (s_portal_pause_requested.load(std::memory_order_acquire) &&
+            s_active_ops.load(std::memory_order_acquire) == 0) {
+            if (file != nullptr) {
+                const bool flushed = fflush(file) == 0;
+                const bool synced = flushed && fsync(fileno(file)) == 0;
+                const bool closed = fclose(file) == 0;
+                if (!flushed || !synced || !closed)
+                    s_binary_failed.store(true, std::memory_order_release);
+                file = nullptr;
+            }
+            s_log_resumed.store(false, std::memory_order_release);
+            s_log_paused.store(true, std::memory_order_release);
+            if (!s_stop_requested.load(std::memory_order_acquire)) {
+                (void)ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(10));
+                if (!s_portal_pause_requested.load(std::memory_order_acquire))
+                    s_log_paused.store(false, std::memory_order_release);
+                continue;
+            }
+        }
         if (s_stop_requested.load(std::memory_order_acquire))
             break;
 
@@ -599,6 +647,10 @@ extern "C" esp_err_t event_log_init(void) {
     s_binary_failed.store(false, std::memory_order_relaxed);
     s_log_complete.store(false, std::memory_order_relaxed);
     s_text_complete.store(false, std::memory_order_relaxed);
+    s_portal_pause_requested.store(false, std::memory_order_relaxed);
+    s_log_paused.store(false, std::memory_order_relaxed);
+    s_text_paused.store(false, std::memory_order_relaxed);
+    s_log_resumed.store(false, std::memory_order_relaxed);
 
     s_queue = xQueueCreateStatic(QUEUE_LENGTH, sizeof(LogRecord), s_queue_storage, &s_queue_struct);
     if (s_queue == nullptr) {
@@ -668,7 +720,8 @@ extern "C" void event_log_write(char level, const char *tag, const char *message
 }
 
 extern "C" esp_err_t event_log_write_durable(char level, const char *tag, const char *message) {
-    if (s_lifecycle.load(std::memory_order_acquire) != Lifecycle::OPEN)
+    if (s_lifecycle.load(std::memory_order_acquire) != Lifecycle::OPEN ||
+        s_portal_pause_requested.load(std::memory_order_acquire))
         return ESP_ERR_INVALID_STATE;
 
     DurableRequest *request = new (std::nothrow) DurableRequest;
@@ -686,7 +739,7 @@ extern "C" esp_err_t event_log_write_durable(char level, const char *tag, const 
         bool accepted = false;
         {
             OperationLease lease;
-            if (!lease) {
+            if (!lease || s_portal_pause_requested.load(std::memory_order_acquire)) {
                 release_durable_request(request);
                 return ESP_ERR_INVALID_STATE;
             }
@@ -781,8 +834,15 @@ extern "C" size_t event_log_text_size(void) {
     OperationLease lease;
     if (!lease)
         return 0;
+    if (text_sd_access_fenced())
+        return 0;
     if (s_text_mutex == nullptr || xSemaphoreTake(s_text_mutex, TEXT_MUTEX_TIMEOUT) != pdTRUE)
         return 0;
+    /* Recheck after admission: the fence must still hold right before stat(). */
+    if (text_sd_access_fenced()) {
+        xSemaphoreGive(s_text_mutex);
+        return 0;
+    }
     size_t total = 0;
     char path[96];
     for (size_t generation = TEXT_ROTATION_COUNT;; --generation) {
@@ -804,8 +864,15 @@ extern "C" esp_err_t event_log_text_read(size_t offset, uint8_t *buffer, size_t 
     if (out_read == nullptr || buffer == nullptr || capacity == 0 || capacity > 1024 || s_text_mutex == nullptr)
         return ESP_ERR_INVALID_ARG;
     *out_read = 0;
+    if (text_sd_access_fenced())
+        return ESP_ERR_INVALID_STATE;
     if (xSemaphoreTake(s_text_mutex, TEXT_MUTEX_TIMEOUT) != pdTRUE)
         return ESP_ERR_TIMEOUT;
+    /* Recheck after admission: no fopen/stat may happen once the SD is fenced. */
+    if (text_sd_access_fenced()) {
+        xSemaphoreGive(s_text_mutex);
+        return ESP_ERR_INVALID_STATE;
+    }
 
     /* Keep descriptors open after releasing the coordination mutex. Renames can
      * then proceed without changing this bounded, generation-consistent view. */
@@ -845,8 +912,8 @@ extern "C" esp_err_t event_log_quiesce(uint32_t timeout_ms) {
         return ESP_ERR_INVALID_STATE;
     if (state == Lifecycle::CLOSED)
         return ESP_OK;
-    if (state == Lifecycle::OPEN) {
-        Lifecycle expected = Lifecycle::OPEN;
+    if (state == Lifecycle::OPEN || state == Lifecycle::PAUSED) {
+        Lifecycle expected = state;
         (void)s_lifecycle.compare_exchange_strong(expected, Lifecycle::CLOSING, std::memory_order_acq_rel);
     }
 
@@ -874,4 +941,49 @@ extern "C" esp_err_t event_log_quiesce(uint32_t timeout_ms) {
             wait_ticks = 1;
         (void)xSemaphoreTake(s_quiesce_changed, wait_ticks);
     }
+}
+
+extern "C" esp_err_t event_log_portal_pause(uint32_t timeout_ms) {
+    if (timeout_ms == 0)
+        return ESP_ERR_INVALID_STATE;
+    Lifecycle expected = Lifecycle::OPEN;
+    if (!s_lifecycle.compare_exchange_strong(expected, Lifecycle::PAUSED, std::memory_order_acq_rel) &&
+        expected != Lifecycle::PAUSED)
+        return ESP_ERR_INVALID_STATE;
+    s_portal_pause_requested.store(true, std::memory_order_release);
+    wake_log_task();
+    const int64_t deadline_us = esp_timer_get_time() + static_cast<int64_t>(timeout_ms) * 1000;
+    while (esp_timer_get_time() < deadline_us) {
+        if (s_log_paused.load(std::memory_order_acquire) &&
+            s_text_paused.load(std::memory_order_acquire) &&
+            s_active_ops.load(std::memory_order_acquire) == 0) {
+            return s_binary_failed.load(std::memory_order_acquire) ? ESP_FAIL : ESP_OK;
+        }
+        vTaskDelay(pdMS_TO_TICKS(5));
+    }
+    return ESP_ERR_TIMEOUT; // Remains fenced; a later call may retry the proof.
+}
+
+extern "C" esp_err_t event_log_portal_resume(uint32_t timeout_ms) {
+    if (s_lifecycle.load(std::memory_order_acquire) != Lifecycle::PAUSED ||
+        cyberdeck_sd_io::global_fenced() || timeout_ms == 0)
+        return ESP_ERR_INVALID_STATE;
+    if (s_portal_pause_requested.load(std::memory_order_acquire)) {
+        if (!s_log_paused.load(std::memory_order_acquire) ||
+            !s_text_paused.load(std::memory_order_acquire))
+            return ESP_ERR_INVALID_STATE;
+        s_portal_pause_requested.store(false, std::memory_order_release);
+        wake_log_task();
+    }
+    const int64_t deadline_us = esp_timer_get_time() + static_cast<int64_t>(timeout_ms) * 1000;
+    while (esp_timer_get_time() < deadline_us) {
+        if (s_log_resumed.load(std::memory_order_acquire) &&
+            !s_text_paused.load(std::memory_order_acquire)) {
+            Lifecycle expected = Lifecycle::PAUSED;
+            return s_lifecycle.compare_exchange_strong(expected, Lifecycle::OPEN, std::memory_order_acq_rel)
+                       ? ESP_OK : ESP_ERR_INVALID_STATE;
+        }
+        vTaskDelay(pdMS_TO_TICKS(5));
+    }
+    return ESP_ERR_TIMEOUT;
 }

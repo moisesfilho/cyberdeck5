@@ -52,7 +52,9 @@ def main() -> None:
     signal_ports = power[power.index("class factory_signal_ports"):power.index("class firmware_ports")]
     assert "cyberdeck_expander_broker::lease" in signal_ports
     assert "lease_ = std::make_unique" in signal_ports
-    assert "if (!lease_ || !*lease_) return false" in signal_ports
+    # Formatting-only: the production reformatted the same condition across two
+    # lines; compare normalized whitespace so the semantic assertion survives.
+    assert "if (!lease_ || !*lease_) return false" in " ".join(signal_ports.split())
     # The shared expander-B lease must be held before the first P4 write and the
     # remaining deadline budget must survive the setup sequence.
     assert signal_ports.index("cyberdeck_expander_broker::lease") < \
@@ -63,7 +65,7 @@ def main() -> None:
     assert "esp_deep_sleep" not in power
     for operation in ("cyberdeck_cat_worker_quiesce", "cyberdeck_ui_audit_quiesce", "cyberdeck_time_sync_stop",
                       "ssh_client_disconnect_and_wait", "screenshot_server_stop", "wifi_mgr_stop",
-                      "bridge_stop", "screen_off_quiesce", "ble_mgr_stop", "event_log_quiesce"):
+                      "bridge_quiesce_for_shutdown", "screen_off_quiesce", "ble_mgr_stop", "event_log_quiesce"):
         assert operation in power, operation
     storage = read("components/m5stack_tab5/src/bsp_storage.c")
     unmount = storage[storage.index("esp_err_t bsp_sdcard_unmount(void)"):]
@@ -91,7 +93,7 @@ def main() -> None:
     ui = (SRC / "platform/display/cyberdeck_ui.cpp").read_text()
     assert "lv_timer_pause(timer)" in ui and "admit_poweroff() override" in ui
     assert "cyberdeck_poweroff_request()" in ui
-    assert ui.count("if (cyberdeck_poweroff_pending()) return;") >= 4
+    assert " ".join(ui.split()).count("if (cyberdeck_poweroff_pending()) return;") >= 4
     screen = (SRC / "platform/display/screen_off.cpp").read_text()
     assert "s_persistence_closing.compare_exchange_strong" in screen
     assert "xSemaphoreTake(s_persistence_stopped, remaining)" in screen

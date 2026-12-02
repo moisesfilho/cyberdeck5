@@ -28,8 +28,7 @@ sensor_handle_t s_sensor = nullptr;
 sensor_event_handler_instance_t s_sensor_handler = nullptr;
 lv_timer_t *s_rotation_timer = nullptr;
 
-void sensor_event_handler(void *, esp_event_base_t, int32_t event_id, void *event_data)
-{
+void sensor_event_handler(void *, esp_event_base_t, int32_t event_id, void *event_data) {
     if (event_data == nullptr || event_id != SENSOR_ACCE_DATA_READY) {
         return;
     }
@@ -44,8 +43,7 @@ void sensor_event_handler(void *, esp_event_base_t, int32_t event_id, void *even
     }
 }
 
-void rotation_timer_callback(lv_timer_t *timer)
-{
+void rotation_timer_callback(lv_timer_t *timer) {
     auto *display = static_cast<lv_display_t *>(lv_timer_get_user_data(timer));
     const auto target = static_cast<lv_display_rotation_t>(s_target_rotation.load(std::memory_order_acquire));
     if (target != lv_display_get_rotation(display)) {
@@ -56,8 +54,7 @@ void rotation_timer_callback(lv_timer_t *timer)
 
 } // namespace
 
-extern "C" esp_err_t imu_reader_start(lv_display_t *display)
-{
+extern "C" esp_err_t imu_reader_start(lv_display_t *display) {
     if (display == nullptr) {
         return ESP_ERR_INVALID_ARG;
     }
@@ -70,7 +67,8 @@ extern "C" esp_err_t imu_reader_start(lv_display_t *display)
     orientation_reset();
     s_first_sample_captured.store(false, std::memory_order_release);
     s_first_sample_sem = xSemaphoreCreateBinaryStatic(&s_first_sample_storage);
-    while (xSemaphoreTake(s_first_sample_sem, 0) == pdTRUE) {}
+    while (xSemaphoreTake(s_first_sample_sem, 0) == pdTRUE) {
+    }
 
     const bsp_sensor_config_t config = {
         .type = IMU_ID,
@@ -127,19 +125,26 @@ extern "C" esp_err_t imu_reader_start(lv_display_t *display)
 
     s_rotation_timer = lv_timer_create(rotation_timer_callback, ROTATION_TIMER_MS, s_display);
     if (s_rotation_timer == nullptr) {
-        imu_reader_stop();
+        /* A0: SO a fase LVGL aqui (o caller detem o display lock).  O sensor ja
+         * iniciado continua de propriedade publicada; o caller para/desregistra/
+         * apaga fora do lock, sem esperar sob o display lock. */
+        imu_reader_stop_lvgl();
         return ESP_ERR_NO_MEM;
     }
     ESP_LOGI(TAG, "IMU iniciado, rotacao automatica habilitada");
     return ESP_OK;
 }
 
-extern "C" void imu_reader_stop(void)
-{
+extern "C" void imu_reader_stop_lvgl(void) {
+    /* A0 fase 1: SO o timer LVGL (caller ja detem o display lock). */
     if (s_rotation_timer != nullptr) {
         lv_timer_del(s_rotation_timer);
         s_rotation_timer = nullptr;
     }
+}
+
+extern "C" void imu_reader_stop_sensor(void) {
+    /* A0 fase 2: FORA do display lock; pode aguardar iot_sensor_delete. */
     if (s_sensor != nullptr) {
         (void)iot_sensor_stop(s_sensor);
         if (s_sensor_handler != nullptr) {
@@ -150,4 +155,10 @@ extern "C" void imu_reader_stop(void)
         s_sensor = nullptr;
     }
     s_display = nullptr;
+}
+
+extern "C" void imu_reader_stop(void) {
+    /* Compat: fases 1+2 no mesmo chamador (callers normais/start-failure). */
+    imu_reader_stop_lvgl();
+    imu_reader_stop_sensor();
 }

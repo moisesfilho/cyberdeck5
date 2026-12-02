@@ -21,6 +21,23 @@ ALLOWLIST = {
         "BSP/SD-card storage adapter",
     "components/cyberdeck/src/apps/screenshot/screenshot_server.cpp":
         "ESP HTTP server/LVGL adapter",
+    "components/cyberdeck/src/apps/portal/cyberdeck_portal_launch_esp.cpp":
+        "FreeRTOS rtos_ops for the portal launch adapter (semaphores, xTaskCreate, "
+        "vTaskDelete(NULL), esp_timer); compiled only under ESP_PLATFORM, so the "
+        "host suite exercises the same launch/join/gate logic through the injected "
+        "seam in the host-covered cyberdeck_portal_launch_adapter.cpp",
+    "components/cyberdeck/src/apps/portal/cyberdeck_portal_http.cpp":
+        "ESP-IDF HTTP server adapter (esp_http_server/esp_random/esp_timer/mbedtls, "
+        "LWIP peers, FreeRTOS task): no host implementation. The decisions it calls "
+        "live in host-covered pure TUs (cyberdeck_portal_policy, _fat, _upload, "
+        "_names, _mdelete) and the route/HTML wiring is pinned by "
+        "test_portal_http_contract.py (fence, session/CSRF, no-clobber, verified upload, route table, secret wiping) plus Tab5 validation",
+    "components/cyberdeck/src/apps/portal/cyberdeck_portal_lifecycle.cpp":
+        "ESP-only portal lifecycle worker: FreeRTOS queue/task, esp_timer deadline, "
+        "BSP SD mount probe and the 20 owner adapters (serial bridge, HTTP, OTA, "
+        "workers, SSH, Wi-Fi, logger, coordinator). Its wiring, ordering and "
+        "fail-closed rules are pinned by test_portal_lifecycle_contract.py and the "
+        "portal open/close cycle was validated on the Tab5",
     "components/cyberdeck/src/apps/control/cyberdeck_control_server.cpp":
         "ESP HTTP server/NVS/FreeRTOS/LVGL command adapter; the pure protocol "
         "(nonce/HMAC/message/plan) is covered by test_control_protocol and the "
@@ -51,6 +68,10 @@ ALLOWLIST = {
         "envelope/placement/listing/decode modules and the LVGL view are "
         "host-covered, and test_image_viewer_contract.py pins the manifest, the "
         "registry capacity and the worker/publication rules",
+    "components/cyberdeck/src/platform/display/cyberdeck_serial_click_injector.cpp":
+        "LVGL display adapter: owns the display lock, widget lookup, click job/delete-event "
+        "lifetime and the synthetic LV_EVENT_CLICKED; the app/serial side only passes "
+        "coordinates/text and receives a typed result. Host TU is empty (#ifdef ESP_PLATFORM)",
     "components/cyberdeck/src/platform/display/cyberdeck_ui.cpp":
         "LVGL/BSP/FreeRTOS composition adapter; behavior is in host-tested models",
     "components/cyberdeck/src/platform/display/screen_off.cpp":
@@ -98,6 +119,24 @@ REQUIRED_COVERED = {
     "components/cyberdeck/src/platform/display/cyberdeck_image_view.cpp",
     "components/cyberdeck/src/apps/control/cyberdeck_control_upload.cpp",
     "components/cyberdeck/src/apps/control/cyberdeck_control_protocol.cpp",
+    "components/cyberdeck/src/apps/portal/cyberdeck_portal_policy.cpp",
+    "components/cyberdeck/src/apps/portal/cyberdeck_portal_fs.cpp",
+    "components/cyberdeck/src/apps/portal/cyberdeck_portal_names.cpp",
+    "components/cyberdeck/src/apps/portal/cyberdeck_portal_fat.cpp",
+    "components/cyberdeck/src/apps/portal/cyberdeck_portal_mdelete.cpp",
+    "components/cyberdeck/src/apps/portal/cyberdeck_portal_upload.cpp",
+    "components/cyberdeck/src/apps/portal/cyberdeck_portal_handoff.cpp",
+    "components/cyberdeck/src/apps/portal/cyberdeck_portal_launch_adapter.cpp",
+    "components/cyberdeck/src/apps/portal/cyberdeck_portal_input_fence.cpp",
+    "components/cyberdeck/src/apps/portal/cyberdeck_portal_click_gate.cpp",
+    "components/cyberdeck/src/apps/serial/cyberdeck_serial_keyboard.cpp",
+    "components/cyberdeck/src/apps/control/cyberdeck_control_input.cpp",
+    "components/cyberdeck/src/apps/wifi/cyberdeck_wifi_survey_export_lifecycle.cpp",
+    "components/cyberdeck/src/apps/wifi/cyberdeck_wifi_state_listener_registry.cpp",
+    "components/cyberdeck/src/apps/wifi/cyberdeck_wifi_stop_lifecycle.cpp",
+    "components/cyberdeck/src/apps/wifi/cyberdeck_wifi_start_runner.cpp",
+    "components/cyberdeck/src/apps/runtime/cyberdeck_deinit_coordinator.cpp",
+    "components/cyberdeck/src/apps/runtime/cyberdeck_ui_failure_ack.cpp",
     "components/cyberdeck/src/apps/network/cyberdeck_netdiag_app.cpp",
     "components/cyberdeck/src/apps/network/cyberdeck_netdiag_controller.cpp",
     "components/cyberdeck/src/apps/network/cyberdeck_netdiag_dns_adapter.cpp",

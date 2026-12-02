@@ -572,6 +572,685 @@ Os alvos excluídos `test_event_log_shim`, `test_cat_worker_runtime` e
 artefatos `_bin` de state machine, event dispatch e store, além dos dois
 contratos, sem duplicar os cenários no agregado.
 
+## Política pura do portal SD (fase de autenticação/lifecycle)
+
+`cyberdeck_portal_app.{h,cpp}` declara o app compilado de serviço
+`cyberdeck.portal`, com manifesto próprio (`1.0.0`), comando `portal`,
+dependência de `cyberdeck.wifi` e recursos display/input/storage/network.
+`cyberdeck_system_apps.cpp` registra o app no runtime (capacidade agora 22
+em runtime e quota); o despacho usa o mesmo catálogo dos demais apps.
+`start()` só valida grants e não inicia listener nem acessa o SD;
+`execute()` recusa a abertura se a porta assíncrona `bind_open` ainda não
+estiver instalada. `mark_closed` é chamado apenas quando o fechamento confirma listener parado,
+gate SD reaberto e owners restaurados (política em
+`apps/portal/cyberdeck_portal_close_policy.h`); `stop()` recusa liberar o
+serviço enquanto houver uma abertura pendente. O comando abre pelo lifecycle
+descrito abaixo (tela física, grant exclusivo e restauração); a versão corrente
+`version.txt` é `1.20.0`.
+O contrato `test_shell_help_contract.py` e o teste `test_shell_help.cpp`
+incluem o manifesto e o help de `portal` sem executar a ativação;
+`test_app_runtime` liga o TU real do app e cobre comando sem porta (rejeição),
+abertura assíncrona simulada, rejeição duplicada e retenção do serviço até o
+ACK de fechamento. Nenhum teste simula a exclusividade física do SD.
+`apps/portal/cyberdeck_portal_view_ui.h` e a integração em
+`platform/display/cyberdeck_ui.cpp` disponibilizam uma tela LVGL exclusiva no
+`s_menu` (mesmo padrão do modal OTA: o window manager é dono da árvore e apaga os filhos no teardown, e a tela fica visível em `ui.dump`/`screen.dump`): `bind_close` exige callback não bloqueante; `show_preparing`
+oculta endereço/código; `show_active` exige `portal::http::active()` antes de
+mostrar o endereço e o código de seis caracteres; `show_failed` apaga ambos.
+`Fechar` por toque só aceita `LV_INDEV_TYPE_POINTER` real; Enter/Esc só
+solicitam saída para `event_origin::physical`. O callback apenas agenda o
+fechamento e a tela permanece até `finish_close` após ACK externo e gate SD
+normal reaberto; deinit recusa destruir a UI enquanto a tela estiver visível.
+As chamadas devem ocorrer na task LVGL; o worker nunca a invoca diretamente:
+`platform/display/cyberdeck_ui.cpp` expõe portas (`portal_show_*`) que tomam o
+display lock e apenas delegam ao `view_ui`.
+
+`components/cyberdeck/include/apps/portal/cyberdeck_portal_lifecycle.h` +
+`src/apps/portal/cyberdeck_portal_lifecycle.cpp` ligam o comando ao handoff:
+`request_open`/`request_close` só enfileiram (task LVGL); o worker
+`portal_life` chama `orchestrator::request` com as 20 portas reais (fence de
+input, fence da admissão de cliques sem parar a ponte USB, HTTP normal fase 1/2, OTA, image, music, cat,
+completion, survey export, audit drain/quiesce, SSH, time sync, predrain Wi-Fi,
+`event_log_portal_pause`, `begin_close`/`drain`/`recheck`, clock e launch) num
+único orçamento de 15 s. `ready_to_grant` → `issue_portal_grant_global` +
+`http::start` + tela com endereço/código (apagado depois do uso). `Fechar`
+para o listener, revoga o grant, reabre o gate (`reopen_after_portal_global`,
+com `abort_portal_close_global` para falha pré-grant) e só então restaura os
+owners e chama `finish_close`. Falha em qualquer passo mostra a tela de erro,
+reverte o gate e restaura os owners. Depois de um fechamento (ou de uma falha
+já restaurada) o lifecycle chama `orchestrator::reset()`, que só aceita a
+reabertura quando a sequência anterior está terminal, o worker foi juntado e o
+gate SD normal voltou; assim `portal` pode ser aberto várias vezes por boot,
+cada vez com grant e código novos. `reset()` durante uma sequência em execução
+é recusado, e a restauração também religa o listener OTA (`cyberdeck_ota::start`),
+que o `resume_after_portal` sozinho deixa parado.
+
+`components/cyberdeck/include/apps/portal/cyberdeck_portal_http.h` e
+`src/apps/portal/cyberdeck_portal_http.cpp` implementam um servidor HTTP
+separado na porta 8081, iniciado pelo lifecycle do portal (abaixo). `start()` exige
+`portal_grant` autorizado pelo coordenador global e retorna um código de seis
+caracteres apenas ao chamador físico; sem grant o servidor não sobe. O site
+`GET /portal` autentica em `POST /portal/login`, que emite uma sessão RAM
+efêmera (cookie HttpOnly/SameSite=Strict, 30 min) após o código, com limite
+de tentativas global por ativação e verificador SHA-256 salgado em RAM.
+`GET /portal/list`, `POST /portal/download` (form nativo, sem blob
+proporcional ao arquivo), `POST /portal/upload` e `POST /portal/mkdir`
+(max_uri_handlers 6) exigem cookie; upload e mkdir exigem também token CSRF
+recebido no login. `mkdir` cria **um** nível dentro de um pai existente
+(`fat::create_directory` → `create_directory_at`, `mkdir` no VFS, nunca
+recursivo), responde 201, 409 para nome existente, 404 para pai ausente e 400
+para path inválido (traversal/relativo). Listagem/upload usam path UTF-8 em
+Base64 no cabeçalho para não depender do limite de URI de 128 bytes; o
+download decodifica `path=` de um formulário URL-encoded no corpo.
+O upload transmite bytes crus, recebe `X-Portal-Path` e `X-Portal-SHA256`,
+recalcula o digest no adapter FAT antes da publicação e não sobrescreve.
+O site calcula SHA-256 incremental em JavaScript puro (WebCrypto não está
+disponível em origem HTTP da LAN); a listagem é paginada e escapa JSON.
+`stop()` fecha a admissão, para o listener, drena operações e libera o grant;
+erro retém o grant para impedir reabertura prematura do SD normal. O ciclo real
+(abrir, site, fechar, reabrir) foi validado no Tab5 em 01/dez/2026.
+`test_portal_http_contract.py` fixa o que só o adapter HTTP pode errar: fence
+de peer LAN + grant autorizado em toda rota, cookie de sessão e CSRF
+(comparação em tempo constante), 409 sem sobrescrita em upload e mkdir, upload
+publicado apenas com corpo completo e SHA-256 conferido, tabela de seis rotas e
+limpeza de sessão/CSRF/credencial em `stop()`. A TU em si é allowlistada no
+`coverage_scope_guard` porque depende de `esp_http_server`/LWIP/FreeRTOS.
+`cyberdeck_portal_close_policy.h` decide o resultado de cada tentativa de
+fechamento: só `complete` libera o app, esconde a tela e rearma o handoff;
+`retry_listener`/`retry_gate`/`retry_restore` mantêm a tela com **Fechar**
+reabilitado e uma linha explicando o motivo (inclusive o nome do owner que
+falhou). Além do toque, o próprio worker repete a sequência a cada 1 s
+(`should_retry_now`/`s_close_state`) enquanto o último outcome não for
+`complete`; a recuperação não depende de o botão estar visível, cenário em que
+a UI recusa novos pedidos de fechamento. A retentativa automática roda
+`close_portal(false)`: refaz a tela e as etapas, mas não reanuncia a falha no
+terminal uma vez por segundo. Cada tentativa publica o outcome em
+`s_close_state` antes de ramificar, então uma retentativa que finalmente
+confirma grava `complete` e para; `finalize_open()` zera o estado ao ativar um
+novo portal, para nenhum pendente de uma sessão anterior fechar o portal
+seguinte.
+`restore_owners()` rastreia por bit quais owners foram realmente quiescidos e só
+considera a restauração completa quando todos os bits voltaram. O log
+persistente é o único que exige repetir a **chamada** de retomada
+(`k_log_resume_attempts` = 3, janela de 3 s + 1,2 s entre tentativas): só ela
+devolve o logger a OPEN; a task dele apenas reabre o arquivo. A retomada do
+clique sintético refaz a prova (`pause_for_serial_stop`) antes de consumir
+`resume_after_serial_start`, porque a primeira tentativa consome a prova mesmo
+quando falha.
+
+`platform/logging/event_log.{h,cpp}` ganhou
+`event_log_portal_pause(timeout_ms)`/`event_log_portal_resume(timeout_ms)`
+para o modo sem reboot: a pausa deixa de admitir registros, drena os já
+enfileirados (incluindo durable), sincroniza e fecha o escritor binário e
+aguarda o texto terminar; timeout conserva o pedido de pausa. A retomada
+somente ocorre após o gate global do SD reabrir, reabre o binário no worker e
+confirma o texto. É o owner `log` do handoff do portal: o lifecycle chama a pausa antes de
+`begin_close` e a retomada (com até 3 tentativas da própria chamada) depois do
+gate SD reaberto. Erros de I/O continuam fail-closed; `test_event_log_runtime`
+cobre pausa, bloqueio durante CLOSED e retomada.
+O estado `Lifecycle::PAUSED` sela a admissão por CAS antes do drain; o flag
+de pausa isolado não impediria um produtor já em corrida de enfileirar depois
+do ACK.
+`portal_predrain::resume_after_portal(sd_open)` e
+`wifi_mgr_resume_sd_after_portal(timeout_ms)` reabrem a admissão Wi-Fi apenas
+depois de o gate normal do SD reabrir, sob o mutex de eventos, sem apagar
+pendências ou credenciais. O fence continua fail-closed em timeout até esse
+ACK; os dois são chamados pelo `restore_owners()` do lifecycle na saída do
+portal.
+`cyberdeck_sd_io::coordinator::reopen_after_portal(owner)` mantém o `reopen`
+original restrito a CLOSING: a saída de CLOSED só aceita o dono do fechamento
+após revogação/drenagem do grant, sem operações vivas nem falha de persistência.
+Depois de `revoke_and_drain` expirar, o coordenador retém o token da geração
+revogada até o reopen: se a última operação terminar entre tentativas, o
+mesmo grant recebe ACK `drained` na repetição e pode liberar o handle. Tokens
+de outras gerações não recebem esse ACK; o reopen limpa a identidade retida.
+`abort_portal_close(owner)` é o rollback de um handoff que drenou o gate e
+terminou em `failed_closed` antes de qualquer grant: sai de CLOSED para OPEN
+somente para o dono do fechamento, sem grant/admissão abertos, sem operação
+viva e sem falha de persistência; uma ativação já revogada continua exigindo
+`reopen_after_portal` (ou reboot). O lifecycle usa `abort_portal_close` como
+rollback de um handoff que falhou antes do grant, e `reopen_after_portal`
+quando já houve revogação.
+`normal_access_ready()` e `global_normal_access_ready()` consultam sob o mesmo
+mutex o gate OPEN, a ausência de grant vivo e de falha de persistência;
+sem coordenador global vinculado a resposta é false. A saída do portal usa
+essa condição para autorizar a restauração dos owners e antes de esconder a
+tela.
+`test_sd_io_coordinator` cobre a recusa antes da revogação e um segundo ciclo;
+`test_event_log_runtime` cobre pausa, bloqueio durante CLOSED e retomada do
+writer no mesmo boot, usando o relógio virtual do harness.
+
+`components/cyberdeck/include/apps/portal/cyberdeck_portal_policy.h` e
+`src/apps/portal/cyberdeck_portal_policy.cpp` contêm apenas credencial,
+throttling configurável, sessões com armazenamento bounded fornecido pelo caller
+e máquina OFF/ACTIVATING/ACTIVE/EXIT. A senha tem seis caracteres escolhidos
+uniformemente do alfabeto definido no header; entrada normaliza somente ASCII
+minúsculo. O segredo persistente é representado por salt+verifier e a derivação
+criptográfica e RNG são seams injetáveis; NVS/ESP, HTTP, SD e UI não fazem parte
+deste módulo. A admissão local é um argumento explícito da transição. A sessão
+usa token RNG, expiração e geração, sem armazenamento estático/global; falta de
+slot falha fechado, logout revoga token individual ou todos. Falha de criação
+de credencial invalida o verificador anterior antes de tentar rotação.
+`exit_local` fecha a admissão e mantém ambos os runtimes bloqueados em EXIT;
+somente `exit_complete`, emitido depois de parar o site, drenar os pedidos e
+restaurar os donos normais, retorna a OFF sem reboot. Falha de ativação também
+permanece em EXIT até esse ACK; rollback comprovado durante ACTIVATING pode
+voltar diretamente a OFF. Não há consumidor de `exit_complete` no firmware
+ainda: a transição pura não constitui prova de isolamento ou restauração.
+`test_portal_policy.cpp` exercita N-1/N/N+1 de credencial e
+throttle, geração/derivação, expiração/revogação/generation de sessão e transições.
+`rate_limited(state, now, policy)` também falha fechado quando threshold, janela
+ou cooldown são zero; o chamador precisa consultar essa decisão antes de aceitar
+credenciais.
+O RNG/derivador determinístico do teste verifica contrato, não fornece prova de
+segurança criptográfica. Este estágio não inicia servidor nem integra o portal.
+
+`components/cyberdeck/include/apps/portal/cyberdeck_portal_fs.h` e
+`src/apps/portal/cyberdeck_portal_fs.cpp` fornecem a camada de path e filesystem
+read, testável por callbacks. Paths absolutos são validados sem normalizar
+traversal; os testes POSIX de host usam handles parentais e `openat` +
+`O_NOFOLLOW`, mas isso descreve somente o backend POSIX, não contrato FatFs.
+`list_page` retorna nomes ordenados por
+bytes e pagina por cursor, omitindo symlinks/special. A listagem tem **duas
+etapas**: primeiro enumera e seleciona a página (nome + tipo, sem abrir nada),
+depois abre e mede **somente** as entradas regulares efetivamente emitidas
+(`≤ page_capacity`), uma de cada vez, com `size` vindo de `stat_open_file`
+(fstat do handle aberto) — nunca de cache de `readdir`/`stat` de path nem de
+mtime; diretório fica com `size = 0`. Candidatos fora da página não custam
+open/fstat e não podem abortá-la. Se o open/fstat falharem, ou o tipo mudar, ou
+a identidade de objeto observada divergir da listada (quando o backend fornece
+`identity_object`), a página falha fechada com o status tipado
+(`not_found`/`io_error`), não publica nada e fecha todos os handles que abriu.
+Ponte de tamanho (NEG-FAT-17): o adapter expõe
+`fat::size_from_stat_bits(raw, width32, out)`, que reinterpreta o padrão de 32
+bits de `st_size` (sem sinal) e cobre todo o domínio `FSIZE_t`
+`0..0xFFFFFFFF` — a metade assinada `0x80000000..0xFFFFFFFF` é tamanho válido,
+não erro. Com ABI de 32 bits qualquer padrão é aceito; numa ABI mais larga
+(host) só `0..0xFFFFFFFF` é aceito e negativos/valores acima são recusados. O
+FS puro recebe `uint64_t` e **nunca** converte negativos. Evidência do probe
+focado (sem `idf.py build`): com as flags reais de `vfs_fat.c` do
+`build/compile_commands.json` e `riscv32-esp-elf-g++` 15.2.0,
+`static_assert(sizeof(off_t)==4)`, `sizeof(st_size)==4`,
+`is_signed<st_size>` e `sizeof(uint32_t)==4` compilam (`-fsyntax-only`, exit 0)
+e o controle de 8 bytes falha; o `FSIZE_t` do FatFs é `DWORD`
+(`FF_FS_EXFAT 0`). O adapter mantém `static_assert` equivalente sob
+`ESP_PLATFORM`, então um build futuro com ABI diferente falha em vez de
+converter errado. Não há teto de 2 GiB: o máximo FAT32 é 4 GiB−1. `download` verifica o
+handle aberto e transmite por buffer caller-owned. `test_portal_fs.cpp` usa um
+filesystem POSIX temporário e regressões de symlink/TOCTOU, paginação concorrente,
+falhas de stream e fechamento, além de size por fstat, arquivo que desaparece
+antes do open, fstat forçado a falhar e contagem de handles vivos; cobre também
+a propriedade de duas etapas (página de 2 entradas faz exatamente 2 opens e 2
+stats, candidato fora da página com open falhando não aborta a página, e página
+só de diretórios faz zero opens). O download é exercitado com tamanhos
+`0, 1, 511, 512, 513, INT32_MAX, 0x80000000, 0xFFFFFFFF` num fake sequencial
+(sem seek, sem buffer proporcional): `bytes_sent`/total entregue iguais ao
+tamanho do handle, `S=0` sem chamar o sink, EOF curto → `io_error`, `read` maior
+que o buffer → `io_error` e falha do sink → `sink_error`. `create_directory`, `rename_no_replace`,
+`remove_file` e `remove_empty_directory` também são operações puras via seam;
+rename exige callback explicitamente no-clobber (o teste POSIX usa
+`renameat2(RENAME_NOREPLACE)`). A validação de callbacks foi separada por
+operações de leitura/escrita, permitindo o adapter read-only sem fornecer
+callbacks mutadores. Os TUs do portal (policy, FS, names e adapter) são
+marcados como `REQUIRED_COVERED` no `tools/coverage_scope_guard.py`, com paridade
+da fixture em `test_coverage_scope_guard.py`; isso não foi executado como gate
+global de cobertura nesta fase. Upload, batch, HTTP e UI não fazem parte deste
+slice.
+
+`cyberdeck_portal_fat::upload` (adapter) embrulha a transação pura no VFS FAT:
+opera sob o `portal_grant` autorizado (`portal_grant_authorized`) e o **mesmo**
+`s_operation_mutex` de `list_page`/`download`, com a checagem de mount; resolve o
+diretório pai por componentes CP437, valida alvo e staging com `append_path`
+(CP437/LFN/orçamento de path nos **dois** nomes) e mantém no máximo dois
+descritores (DIR + staging) dentro do teto de cinco. A resolução do diretório pai abre cada componente em UTF-8 e deixa
+`open_directory_at` converter para CP437 **uma única vez** (sem duplo encode em
+`/café`), fecha todo handle intermediário em qualquer retorno antecipado
+(guarda RAII, inclusive para caminhos malformados como `/a/b/..`) e mantém o
+root emprestado. `open_parent` devolve o DIR resolvido, `create_exclusive` usa
+`O_CREAT|O_EXCL` (no FatFs, `FA_CREATE_NEW` → `FR_EXIST`; `O_NOFOLLOW` não é
+real no FAT) e **pula** qualquer candidato de staging cujo casefold FAT seja
+igual ao do alvo (alvo `.upload.1.tmp`/`.UPLOAD.1.TMP` não publica sobre si
+mesmo; apenas tenta o próximo nome, sem remover nada). `write`/`fsync` são
+sequenciais,
+`close_verified` lê o tamanho pelo `fstat` do **mesmo** handle (ponte de 32
+bits), `publish_no_replace` é `rename()` direto — o `f_rename` do IDF 6.1
+retorna `EEXIST` para outro objeto, o que o adapter mapeia para
+`already_exists` e **nunca** faz `unlink` do alvo — e `remove` só apaga o
+staging desta transação. O digest é fixado no adapter: no ESP,
+`platform_digest_ops()` liga `mbedtls_md` (SHA-256 incremental, um contexto
+serializado pelo mutex), libera o contexto também quando `setup`/`starts`
+falham (`initialized = true` é atribuído imediatamente após `mbedtls_md_init` e
+antes de `setup`/`starts`, condição de `bound_digest_reset`) e
+`platform_digest_release()` é chamado ao fim de **todo** upload — inclusive
+mismatch/erro que saem antes do `finish` —, então um contexto não fica retido
+até o próximo `start`. O harness `tests/host/keymap/test_portal_fat_mbedtls.cpp` (alvo
+`test_portal_fat_mbedtls`, no agregado `test`) compila o **branch ESP real** do
+adapter com `-DESP_PLATFORM` contra o shim mínimo `mbedtls_shim/mbedtls/md.h` e
+verifica init/free balanceados em sucesso, falha de `setup`, falha de `starts`,
+info nula, falha de `update` com release antecipado, release duplo e reuso após
+aborto. Os macros de probe são test-only e amarrados: definir
+`CYBERDECK_PORTAL_FAT_ABI_HOST_PROBE` sem `CYBERDECK_HOST_TEST_ABI` gera
+`#error`, e os `static_assert` de ABI continuam ativos nos builds de firmware
+(sem `CYBERDECK_HOST_TEST_ABI`). O shim não entra em firmware. no host, o binário de teste precisa fornecer o mesmo
+símbolo com SHA-256 real (o teste usa o primitivo NIST em `hash_shim`), nunca
+um mock no firmware. `test_portal_fat` cobre upload com `--wrap=write`
+(injeção de escrita curta/`ENOSPC`/`EIO`), staging colidente (`.upload.1.tmp`
+de terceiro preservado), colisão de publicação com precheck escondido (prova o
+`EEXIST` do rename direto, alvo intacto), digest mismatch, vazio, nome
+CP437/UTF-8, orçamento de path, grant vazio/estrangeiro, diretório aninhado CP437 (`/café`), 40 rodadas de
+caminhos malformados profundos sem esgotar descritores, alvo de staging exato e
+com variação de caixa, release do digest em upload abortado e ausência de
+leases sobrando. A semântica no-clobber do rename é emulada no shim POSIX porque o
+host não tem `f_rename`; nenhuma prova de FatFs/cartão é alegada.
+
+`cyberdeck_portal_upload.{h,cpp}` é a transação pura de upload do portal
+(REQ-PORTAL-03/AC-03): recebe o corpo **sempre desde o offset 0**, sem
+retomada, `Range`, `O_APPEND`, `lseek` ou `pread/pwrite` (o seam não tem
+callbacks de seek/append/truncate), e escreve num arquivo de staging **novo e
+exclusivo** no diretório pai do alvo (nunca no alvo). O tamanho declarado aceita
+todo o domínio `FSIZE_t` `0..0xFFFFFFFF` (máximo FAT32 = 4 GiB−1; acima disso é
+`invalid_size` antes de criar staging); o stream usa um buffer fixo do
+chamador, então a memória não cresce com o tamanho. O seam `file_ops`
+(`open_parent`, `create_exclusive`, `write`, `sync`, `close_verified`,
+`publish_no_replace`, `remove`, handles opacos) é implementável pelo VFS FAT:
+escrita curta/zero/maior, `sync` falho, tamanho verificado por `fstat` do
+próprio handle divergente, fonte curta/longa e falha do sink falham fechado e
+tipado, e a publicação `publish_no_replace` exige no-clobber atômico do backend
+(FatFs deste IDF implementa por rename direto — o seam **não** promete
+atomicidade contra queda/remoção física nem generaliza para outro filesystem).
+Qualquer falha remove **somente** o staging criado por esta transação e nunca o
+alvo; colisão de staging tenta um nome novo (limitado por
+`k_max_temp_attempts`). O handle do diretório pai é liberado exatamente uma vez
+em todos os caminhos pós-`open_parent` — sucesso, recusa de staging, falha de
+fonte/escrita/sync/close/tamanho/publicação e precheck de alvo existente — e o
+staging é removido antes desse fechamento. Digest do corpo (NEG-UP-DIG-01..06, aditivo a NEG-FAT-09): o upload recebe
+`expected_sha256_hex` obrigatório do envelope autenticado — exatamente 64 hex
+minúsculos, sem normalização (`parse_sha256_hex`) — e um seam `digest_ops`
+(`start/update/finish`) injetado, sem criptografia implementada no módulo
+(produção usa o hash portátil do projeto/mbedtls; o host usa um primitivo de
+teste com vetores NIST). Ausente/vazio → `missing_digest`, malformado
+(63/65/maiúsculas/espaços/`0x`/não-hex) → `invalid_digest`, ambos **antes** de
+criar staging; o módulo recomputa SHA-256 incremental sobre exatamente os bytes
+gravados (estado fixo, update por chunk, finish uma vez) e compara os 32 bytes
+em tempo constante **antes** de `sync`/`close_verified`/`publish_no_replace`.
+Mismatch, falha do primitivo (`digest_error`) ou divergência de tamanho removem
+apenas o staging da transação, fecham o pai exatamente uma vez e não publicam;
+o digest do cliente nunca é aceito sem recomputação. `0xFFFFFFFF` usa um dublê
+de digest que conta bytes (SHA-256 real de 4 GiB não é orçamento de teste
+unitário), enquanto vazio/`abc`/mesmo-tamanho-com-1-byte e chunks 1/`cap±1` usam
+vetores SHA-256 reais. `test_portal_upload.cpp` cobre `0`, fronteiras de chunk
+(`cap-1/cap/cap+1`), `INT32_MAX`, `0x80000000`, `0xFFFFFFFF` com fonte fake que
+conta bytes (iterações ~4096 com buffer de 1 MiB, sem alocar memória
+proporcional), colisão de staging, alvo pré-existente (precheck e colisão no
+publish), fonte curta/longa, `read` maior que o buffer, erro de fonte, escrita
+parcial/zero/maior, `ENOSPC`, falha de `sync`, falha de close, tamanho
+verificado divergente, falha de `remove` (erro original preservado) e
+`>0xFFFFFFFF` rejeitado antes de abrir o pai. Mutações: remover a checagem de
+EOF curto e remover `put == got` fazem o alvo falhar; retirar o cleanup não
+compila (`-Werror`); remover `close_parent` de `fail()` faz a regressão de
+fechamento reportar `opens=1 closes=0` em cada caso pós-abertura; pular
+`digest.update` e comparar só 8 dos 32 bytes fazem os testes de digest falhar
+(o byte mutado é o último). Sem
+adapter FAT/HTTP/UI/flash/cartão/hardware: a garantia física do rename e a
+integração do handler continuam pendentes.
+
+`cyberdeck_portal_handoff.{h,cpp}` é a máquina pura do handoff do portal
+(NEG-HANDOFF-01..12, REQ-PORTAL-06/09): API interna (sem rota/serial/UI) com
+portas injetadas estreitas e ordem canônica fixa — input fence → serial stop →
+HTTP fase 1 (close normal admission) → HTTP fase 2 (stop verificado) → OTA
+quiesce → image/music/cat/completion quiesce → survey export quiesce (worker
+`wifi_survey_io`/`persist_document`, escritor SD real) → audit save/drain →
+audit quiesce → SSH → time-sync → Wi-Fi B1 predrain (gate ainda OPEN) →
+event_log quiesce (depois de todos os owners) → `begin_close` (owner único) →
+drain → recheck (mount/persistence_failed/fence/epoch/network). `request()`
+é **não bloqueante** e o módulo **não cria nem junta thread**: faz CAS
+`idle→running`, valida budget/portas/overflow, amostra o clock uma vez e chama a
+porta injetada `launch(context, entry, arg)` (`launch_result::scheduled|failed`);
+nenhuma porta de owner roda na thread chamadora e não há espera por join. Uma
+falha de launch é terminal (`failed_step()=="launch"`, `request_result::
+launch_failed`) e não toca porta alguma; um launcher defeituoso que invoque o
+entry depois é ignorado (estado já terminal) e um entry duplicado também
+(claim atômico único). O adapter ESP com stack explícita/task própria é
+dependência do wiring; aqui o worker é do chamador (o teste host usa
+`std::thread` e faz o join). Dono/limpeza: `orchestrator`, `ports` e
+`ports::context` precisam viver até o estado terminal, e o join (nunca no
+destrutor, nunca na task LVGL) é do dono de lifecycle. Cada porta recebe o
+**mesmo deadline monotônico global** (`remaining`, nunca budget por passo);
+uma amostra de `now_us` que regride — inclusive para antes de `begin` — falha
+terminal (`failed_step()=="clock"`) antes do próximo passo, sem nunca ampliar a
+janela; `begin+budget` que estouraria `uint64` é rejeitado antes de tocar
+qualquer porta. Um passo após o deadline não é chamado e qualquer
+falha/timeout/`busy` encerra imediatamente em `FAILED_CLOSED`, com o nome do
+passo preservado. A primeira chamada executa exatamente uma sequência; chamadas
+repetidas/concorrentes devolvem `already_active`/`terminal_failed` sem chamar
+portas. O estado final é `READY_TO_GRANT` ou `FAILED_CLOSED`: a máquina **não**
+emite grant, não abre listener/ACTIVE, não reabre HTTP/SD, não reinicia nem para
+o rádio. O fence de input é uma porta (o modal físico continua sendo
+despachado). `test_portal_handoff.cpp` cobre ordem canônica com uma chamada por
+passo, posição de `survey_export_quiesce` entre `completion_quiesce` e
+`audit_save_drain`, porta obrigatória ausente (inclusive `launch`), launcher
+recusado sem I/O e entry tardio ignorado, schedule bem-sucedido, entry
+duplicado, retorno de `request()` com a porta bloqueada e callback comprovadamente
+fora da thread chamadora, join feito pelo dono, falha em cada passo (terminal +
+sem passos seguintes), deadline global (passo seguinte não chamado; budget
+0/overflow → `invalid_argument` sem I/O), clock regressivo terminal em três
+formas (depois de `begin`, relativo à amostra anterior e antes de `begin`) sem
+ampliar o budget, chamada concorrente/repetida com barreira (sem duplicar
+passos) e falhas de `begin_close`/drain/recheck sem reopen/grant. As portas
+existem como passos explícitos; o adapter real de cada uma pertence ao wiring
+futuro. Nada de ACTIVE/grant/hardware neste slice.
+
+`cyberdeck_portal_launch_rtos.h` + `cyberdeck_portal_launch_adapter.{h,cpp}` +
+`cyberdeck_portal_launch_esp.{h,cpp}` implementam o adapter de `ports.launch`
+(NEG-LAUNCH-ESP-01..11). A lógica é host-testável atrás do seam `rtos_ops`
+(semáforo binário de conclusão, `task_create`, `self_delete`, relatório de stack
+high-water, clock monotônico); `task_launcher::launch` cria `done` **antes** da
+task, passa stack `k_stack_bytes` (8192 B) e prioridade `k_priority` (3)
+explícitas, copia o pedido num contexto estável e retorna `scheduled` sem esperar
+o worker nem chamar portas; falha de `task_create` devolve `failed` e libera
+síncrono semáforo/contexto/handle (nenhum órfão). O worker executa `entry(arg)`
+no máximo uma vez (gate atômico de uso único), reporta o high-water, dá `done` e
+só então faz `self_delete` (`vTaskDelete(nullptr)`); o seam não expõe
+delete-por-handle, logo o adapter nunca deleta task alheia. `join(deadline_us)`
+usa o deadline **absoluto** do handoff (nunca janela própria): sucesso invalida o
+handle sem lê-lo e libera uma única vez; timeout/quarentena retêm `done`,
+contexto e handle para um join posterior consumir um `done` tardio, e
+`cancel_start()` desarma um worker que ainda não entrou (thread do entry e
+`done` tardio continuam seguros). `launch` amostra `now_us` **antes** de criar o
+worker e guarda a baseline monotônica: um join com `now` abaixo dela (regressão
+entre launch e o primeiro join) ou abaixo da amostra anterior devolve
+`clock_invalid` com zero take e zero free, em quarentena sticky. As consultas
+`joined/quarantined/holds_request/task_handle` são leituras lock-free (não
+bloqueiam atrás de um join em andamento) e apenas diagnóstico; o handle
+publicado no `launch` pode ficar obsoleto depois de `done` e nunca é lido,
+comparado ou liberado por ninguém. Não há join no destrutor nem detach: o dono de
+lifecycle junta fora da LVGL depois do estado terminal. `cyberdeck_portal_launch_esp.cpp`
+é o TU fino `#ifdef ESP_PLATFORM` (xSemaphoreCreateBinary/xSemaphoreTake/
+xTaskCreate/vTaskDelete/esp_timer_get_time) allowlisted no coverage guard.
+`test_portal_launch_adapter.cpp` cobre falha de criação observável com limpeza e
+stack/prioridade explícitas, launch assíncrono com entry exatamente uma vez
+fora da thread chamadora, `done` precoce, thunk duplicado (token binário),
+retenção até `done`, timeout por deadline absoluto com quarentena e zero
+`vTaskDelete`, cancelamento de worker tardio, consumo do `done` tardio, join
+idempotente/serializado, clock regressivo terminal e o uso do adapter como
+`ports.launch` no handoff real (sem tocar owners, grant, listener ou ACTIVE).
+Nada de wiring, UI, grant/ACTIVE ou reboot nesta fatia.
+
+`cyberdeck_portal_names.{h,cpp}` implementa a camada pura CP437↔UTF-8 para
+componentes e paths absolutos, fold de case compatível com CP437 FatFs,
+rejeição de bytes/caracteres inválidos e limite de LFN pós-conversão. O orçamento
+do path VFS é derivado de `tmp_path_buf[FILENAME_MAX+3]`: no build atual do IDF
+6.1, `FILENAME_MAX=1024`, prefixo FatFs `0:` (2 bytes) e NUL (1 byte), logo
+1024 bytes para o path VFS-relativo, barra inicial incluída. Isso não é quota de
+produto nem usa `FILENAME_MAX` da libc host. `test_portal_names.cpp` cobre
+round-trip exaustivo de bytes CP437 válidos, conversão não representável,
+alias ASCII 8.3 (sem provar fallback LFN→SFN), casefold e fronteiras/budget
+derivados. As sobrecargas `component_to_cp437(utf8, char*, capacity, length)` e
+`fold_component(oem, char*, capacity, length)` escrevem em buffer do chamador
+sem alocar e são usadas pela admissão do multi-delete;
+`k_max_component_bytes`/`k_max_folded_bytes` derivam de
+`k_fat_path_limits.max_lfn_units` (255), não de uma cota de produto. O fold de µ usa o
+representante retornado pelo FatFs; a verificação independente encontrou
+equivalência das classes case-insensitive sobre nomes CP437 representáveis.
+Ainda falta provar conversão/alias no VFS FatFs real; esta camada não executa I/O.
+
+`cyberdeck_portal_fat.{h,cpp}` integra apenas LIST/DOWNLOAD ao `/sdcard` já
+montado: cada entrada recebe um `cyberdeck_sd_io::portal_grant` (opaco,
+move-only), exige `cyberdeck_sd_io::portal_grant_authorized()` — o grant tem de
+ter sido emitido pelo coordenador vinculado em `bind_global` — e adquire uma
+`portal_operation` por chamada, operando com o coordenador em CLOSED pós-drain.
+Grant vazio, liberado/revogado ou **válido de outra instância** é recusado com
+`resource_error`, sem chamada ao VFS e sem adquirir operação no coordenador
+estrangeiro; sem coordenador vinculado no processo toda entrada é recusada
+(fail-closed). Verifica `bsp_sdcard_get_handle()` não nulo,
+serializa operações do portal e limita a cinco descritores abertos. Paths são
+confinados lexicalmente sob o mount e cada nome/path é convertido/validado em
+CP437 e contra o budget antes de chamada VFS. Diretórios usam `opendir`/
+`readdir`/`stat`; downloads fazem `stat` de tipo **antes** do `open` (o FatFs
+responde `ENOENT` para `open` de diretório, então sem o pré-`stat` o erro
+viraria `not_found`) e confirmam tipo/tamanho por `fstat` do handle. O
+FatFs do projeto não tem symlinks; este adapter não usa nem promete `*at`,
+`O_NOFOLLOW` ou `O_DIRECTORY` e não oferece garantia genérica contra corrida de
+path. A listagem usa o mesmo caminho de tamanho: abre cada arquivo e lê o
+`size` por `fstat` do handle (`stat_open_file`), com no máximo um descritor
+extra além do DIR, dentro do orçamento de cinco; falha de open/fstat vira
+status tipado sem publicar página e sem vazar descritor. `test_portal_fat.cpp`
+compila o adapter real com BSP falso, wrappers VFS
+(agora também `--wrap=fstat`)
+para um sandbox POSIX temporário, e testa grant vazio/estrangeiro sem chamada
+VFS, mount, lista CP437, download, pré-`stat` de tipo, erros e caminhos;
+`portal_grant_authorized` é exercitado com um grant realmente válido de outro
+coordenador (recusa por identidade, `release()` imediato do grant estrangeiro e
+revogação sem espera) e num processo filho sem coordenador vinculado
+(fail-closed); cobre ainda `size` de arquivo via handle, nome CP437/case,
+seis arquivos sob o limite de cinco descritores, arquivo listado que desaparece
+antes do open (`not_found`, página vazia), `fstat` falhando (`io_error`, sem
+handle vazado), opens limitados às entradas emitidas por página (2 arquivos → 2
+opens; página só de diretórios → 0 opens), candidato fora da página que falha no
+open sem abortá-la, `entry.size` igual ao padrão de 32 bits injetado (0,
+`INT32_MAX`, `0x80000000`, `0xFFFFFFFF`) e valor fora do domínio
+(`0x100000000`, só host 64-bit) → `io_error`/página vazia. A ponte pura
+`size_from_stat_bits` é testada nos oito padrões de fronteira, nas formas
+sign-estendidas da mesma metade, na recusa de negativos/`>0xFFFFFFFF` na ABI
+larga e na bijeção com `uint64_t`; wrappers host não provam semântica específica
+do FatFs.
+Sem escritores, montagem, operação no cartão, HTTP, UI ou hardware.
+
+`cyberdeck_portal_mdelete.{h,cpp}` é a seleção/multi-delete pura (sem I/O
+próprio e **sem alocação dinâmica**): o chamador fornece `storage{slots, order,
+capacity}` — o limite de itens é decisão do chamador, não uma cota escondida no
+módulo (`capacity()` expõe o valor; não há constante de “máximo de itens”).
+Cada `item` usa buffers fixos derivados do limite LFN do FatFs
+(`names::k_max_component_bytes` e `k_max_folded_bytes`), então admissão e
+execução não alocam. `selection` acumula páginas de **um** diretório, converte
+cada nome para CP437 e deduplica por casefold via índice `order` ordenado
+(busca binária O(log n); inserção desloca o array, limitada pela capacidade do
+chamador — a inserção usa apenas o prefixo já ordenado e só depois avança
+`count_`, invariante coberta por regressão de capacidade cheia em ordem
+inversa). `add_page` valida e **estagia a página inteira** antes de tocar a
+seleção: nome/homônimo inválido ou falta de slots retornam erro tipado
+(`invalid_name`/`invalid_selection`/`resource_error`) sem admitir nenhum item
+daquela página e sem chamar `revalidate`/`remove`. O token de identidade é
+`{nome CP437 canônico, casefold, tipo, tamanho, geração do diretório}` — nunca
+inode/device/mtime (FatFs não os fornece como identidade; mtime não é
+requisito). `page_entry.size` já pode vir da listagem, que agora o obtém por `fstat` do
+handle aberto (`cyberdeck_portal_fs::list_page`); a **revalidação** do adapter
+por handle aberto antes de cada delete continua **pendente** e pertence ao
+slice de escrita (B-2/FAT-ID-02) — este recorte só garante que a listagem
+fornece tipo/tamanho, sem declarar revalidação implementada. Sessão é
+obrigatória: `callbacks::session_id` e `callbacks::session_valid` precisam
+existir (`invalid_state` se ausentes), `begin` recusa identidade `0` ou morta
+(`unauthenticated`), e `add_page`/`confirm`/`execute` recebem o id na chamada —
+sessão estranha recebe `unauthenticated` sem alterar a seleção nem consumir a
+confirmação de S1; revogação/rotação invalida (`stale`, zero remoções) e é
+rechecada **antes de cada item** e imediatamente antes de cada `remove`, então
+uma sessão revogada no meio do lote para antes da próxima remoção. Nos caminhos
+de lote inválido/estale o `execute` escreve **todos** os slots do buffer de
+resultados do chamador como `not_attempted` (nunca depende de valor residual). Uma
+única `confirm()` autoriza uma única `execute()`. `execute` recebe um buffer de
+resultados do chamador (buffer curto é recusado antes de remover qualquer item)
+e a recusa `busy` é **só reentrância por instância**: NEG-FAT-16 (um writer
+global para todas as seleções, sessões e demais mutações do portal) **não** é
+fornecido por esta classe e depende do lock do servidor na integração. Antes de
+cada item o manager reconsulta `generation` e aplica `revalidate`; qualquer
+mutação via portal (inclusive rename do diretório pai) deve ser sinalizada por
+`notify_namespace_mutation()` e invalida a seleção inteira (`stale`, itens
+`not_attempted`, nada apagado). Divergência de identidade no item para o lote
+com `stale` para esse item e `not_attempted` para o resto; erro de `remove`
+(incl. `media_error`) para o lote com `failed` no item e resto
+`not_attempted`, sem retry. Não há exclusão recursiva nem operações de
+diretório. `test_portal_mdelete.cpp` cobre seleção entre páginas (case/CP437),
+páginas inválidas, autenticação/sessão obrigatória, confirmação única,
+invalidação por geração/notify, item substituído (geração igual) intocado,
+stop no primeiro erro, `media_error`, reentrância com barreira, capacidade
+injetada pelo chamador com página mista recusada atomicamente e sem
+`revalidate`/`remove` (MDEL-09), sessão estranha sem consumo da confirmação,
+revogação/rotação e identidade zero (MDEL-10). Mutações testadas: inserção no índice fora do prefixo ordenado (heap overflow
+detectado por ASan), aceitar acima da capacidade (corrompe/falha), inserir
+parcialmente a página que estourou,
+remover `revalidate`, ignorar `generation`, remover o single-flight de
+instância, aceitar sessão `0` e remover a comparação de sessão fazem o alvo
+falhar. Residual declarado: troca física do cartão sem erro observável não é
+detectável por esta camada (NEG-MDEL-08, documental).
+
+## Gate de clique sintético e drain serial (portal/D2)
+
+`components/cyberdeck/include/apps/portal/cyberdeck_portal_click_gate.h` e
+`src/apps/portal/cyberdeck_portal_click_gate.cpp` implementam o gate dos cliques
+SINTÉTICOS (`ui.tap`/`ui.click`): cada clique reserva um ticket com id monotônico
+(`schedule`, cap `k_max_tickets`), o callback re-checa fence/ticket sob o mutex,
+incrementa in-flight e só então chama `lv_obj_send_event` fora do lock; `exit`
+decrementa e sinaliza `wait_ops::signal`. `arm`/`quiesce` publicam o fence sticky
+(`try_to_lock`, 0-wait) e o timeout é sticky; `pause`/`prove_clean`/`resume`
+usam geração de atividade + época da pausa para provar limpeza (proof não
+forjável); `quarantine` é fail-closed para teardown. `pending_jobs` é atômico e
+conta o job do enfileiramento até o free (zumbi incluído).
+
+`in_flight()`/`active_tickets()` são **bounded**: contadores atômicos
+(`in_flight_`, `active_`) lidos sem o mutex, porque o drain roda sob deadline e
+seis call sites do injector os consultam com o display lock tomado
+(`:302` status do teardown, `:320` `wait_in_flight_drained`, `:383` pause,
+`:436` quiesce, `:454`/`:460` resume). Invariante verificada: o incremento
+(reserva/claim) é publicado **antes** da checagem final do fence sticky e
+desfeito sob o mutex quando ela nega, então um leitor nunca vê 0 para um
+ticket/callback que ainda pode executar (sem falso ACK) — e nunca espera o
+mutex. Toda escrita dos contadores ocorre com o mutex em mãos (exclusividade
+das composições com `tickets_`/geração). `last_schedule_error()` também é
+**bounded e lock-free**: o erro do último `schedule` é um
+`std::atomic<schedule_error>` (`last_error_`, default `none`) escrito com
+`store(relaxed)` em todos os pontos — inclusive no pre-check 0-wait de
+`schedule`, que roda FORA do mutex — e lido com `load(relaxed)`; antes, a
+escrita fora do mutex contra a leitura sob o mutex era data race real (TSan
+exit 66) e uma espera de mutex no caminho com display lock
+(`schedule_click`/`schedule_target`). Semântica externa preservada: inicial
+`none`, valor do último resultado, e a deteccção `fenced`/`backpressure` dos
+callers do injector. Getters que ainda tomam o mutex (`paused`, `fenced`,
+`timed_out`, `quarantined`) estão fora desse caminho e permanecem como risco
+adjacente.
+
+`components/cyberdeck/src/platform/display/cyberdeck_serial_click_injector.cpp`
+(ESP-only) mantém o registro bounded de jobs (`k_click_jobs` = cap do gate),
+`cleanup_click_job` idempotente (remove delete cb → cancel → unregister/`-1` →
+free) e os caminhos de stop/teardown (`teardown_click_jobs[_status]`,
+`pause_for_serial_stop`, `quiesce_for_shutdown`, `resume_after_serial_start`).
+**Invariante do registro (BLOCKER 18:26):** nenhum job entra em `lv_async_call`
+sem slot registrado e contado; `register_click_job` devolve `bool` e, sem slot
+livre (capacidade normal: o ticket do gate volta antes do unregister e zumbis
+invalidados por delete seguem registrados), `schedule_click` recusa com
+`result::backpressure` — cancela o ticket, libera o job uma vez e **não**
+quarentena o gate (quarentena bloquearia `arm`/`resume` do stop serial para
+sempre; ela fica reservada a ambiguidade real de teardown). O erro público não
+muda: o bridge já mapeia `result::backpressure` para `internal` +
+"click scheduling busy".
+`drain_pending(budget_ms)` é **não destrutivo**: publica `fence_nowait`, nunca
+cancela/invalida/libera, não pega display lock e faz ACK apenas com
+`pending_jobs == in_flight == active_tickets == 0`. O deadline fica no domínio
+`int64` do relógio monotônico e é conferido **antes e depois** de cada leitura;
+`budget == 0`, base `<= 0`, relógio regressivo (`now < start`) e
+`start + budget*1000` fora do domínio (`UINT32_MAX` ms cabe) falham fechado com
+`timeout`, retendo jobs/UI para retry.
+
+Testes: `test_portal_click_gate.cpp` (alvo `test_portal_click_gate`) cobre cap,
+fence/arm, pausa/época, proof e — sob a macro de teste
+`CYBERDECK_PORTAL_CLICK_GATE_HOST_LOCK_HOOK` (ausente em produção) — leitura
+bounded com `mutex_` retido por outro thread, ticket sem job visível como
+active-only e claim publicado antes da decisão final, e `last_schedule_error()`
+concorrente com `schedule` (writer/reader) provando que o erro é lock-free e
+consistente (o gate do race é o TSan; o probe de antes/depois está registrado na
+nota do coder: antigo = exit 66, atual = 0). Harnesses
+`click_injector_harness` (64 checks) e `click_injector_drain_harness` (16 casos,
+cada um em processo novo com ASan/UBSan e `test-tsan`) cobrem queue/zumbi/
+in-flight/retry, `tiny_budget`, `negative_clock[_empty]`, `wrap_clock`,
+`max_budget`, `contention`, `teardown`, `normal_stop` e
+`registry_full[_recover]` (registry saturado recusa sem enfileirar, drain só
+ACKa apos o consumo real e um slot livre volta ao normal). O relógio falso do shim
+(`click_injector_harness/shim/esp_timer.h`) é atômico para não ser a única race
+sob TSan.
+
+## W-runner: stop/retry e start/rollback do Wi-Fi (slices 1-2)
+
+`components/cyberdeck/include/apps/wifi/cyberdeck_wifi_stop_runner.h` e
+`src/apps/wifi/cyberdeck_wifi_stop_runner.cpp` contêm a orquestração do
+stop/retry extraída de `wifi_mgr_stop`; `cyberdeck_wifi_start_runner.{h,cpp}`
+contém start/rollback (TUs puros C++17, host-testáveis, sem
+ESP/FreeRTOS/LVGL). `cyberdeck_wifi_lifecycle::lifecycle` continua a **única**
+máquina de fases: o runner só dirige `begin_stop`/`on_scan_lock`/`on_join`/
+`on_quiesce`/`finish_stop` e `begin_start`/`on_resume`/rollback; usa `current_pending()` para decidir o passo
+pendente (inclusive pular join/quiesce já provados num retry pós-ACK). Portas
+(21, todas tipadas): dono único (`try_enter`/`leave` na mesma flag
+`lifecycle_busy`), relógio, `invalidate` (token/geração/flags),
+`scan_lock(ms)`/`invalidate_scan_state`, `stop_timers`/`scan_stop`,
+`unregister_handlers`, `join_event(ms)`/`join_net(ms)`, `quiesce_listeners(ms)`,
+`wipe_sensitive`, cinco portas de teardown observado
+(`{confirmed, benign_absent, error}` com allowlist explícita no adapter:
+`ESP_ERR_WIFI_NOT_STARTED`, `ESP_ERR_WIFI_NOT_INIT`, `ESP_ERR_NOT_FOUND` no
+unregister e `ESP_ERR_INVALID_STATE` no event loop; `esp_netif_destroy` é void
+nesta IDF e a chamada é a própria confirmação), `delete_timers(ms)`,
+`release_queue_and_mutexes` e `teardown_coordinators`. O runner falha fechado:
+orçamento 0 não chama porta alguma, lock de scan usa `min(k_scan_lock_cap_ms,
+saldo)`, delete de timers sem saldo/confirmação retorna `timeout` retendo tudo,
+erro de teardown/wipe retorna `invalid_state`, e `stopped` só vem de
+`finish_stop()` depois de tudo confirmado. `wifi_mgr_stop` e `wifi_mgr_start`
+montam as portas uma vez e chamam cada runner uma vez; `rollback_start` foi
+absorvido pelo runner, sem sequência duplicada no manager. Extensão mínima no
+seam: `begin_stop` em `stopping` com
+`pending::none` re-arma o deadline e devolve `start` (retry de teardown depois do
+ACK) e, com `mark_stop_aborted()` registrado (runner saiu SEM finish, ex.:
+unregister falhou antes do quiesce), devolve `retry_join`/`retry_quiesce`
+conforme `pending_`; sem esse flag um stop ATIVO continua `invalid` (nunca dois
+stops concorrentes). O flag é limpo ao consumir o retry, em `finish_stop`, em
+`begin_start` e no início de um stop novo; `finish_stop` segue fail-closed com
+pendência/scan retido. Os 167 checks do seam seguem verdes.
+
+Limitação declarada (B5) no header do stop runner e, para start/rollback, a
+limitação análoga está em `cyberdeck_wifi_start_runner.h`, `docs/WIFI.md` e
+`docs/ARCHITECTURE.pt-BR.md`; os contratos
+`test_wifi_stop_runner_contract.py` e `test_wifi_start_runner_contract.py`
+verificam bindings únicos e ausência de sequência duplicada. Harness
+`test_wifi_stop_runner` (310 checks) e `test_wifi_start_runner` (365 checks)
+rodam cada TU real com o seam real e portas falsas (ordem golden, saldo,
+quarentena/retry explícito, falhas observadas e ausência de publicação falsa).
+
+## Hash/upload do lado do navegador (portal)
+
+`web/portal/portal_hash.mjs` calcula SHA-256 incremental no navegador sobre um
+`File` usando `File.slice()` em chunks fixos (`DEFAULT_CHUNK_BYTES`, 4 MiB),
+com estado de hash fixo (memória O(chunk), não O(arquivo)), `yield` entre
+chunks para a UI, `AbortSignal` observado antes de cada leitura e retorno de
+exatamente 64 hex minúsculos. `validate_file_size` aceita `0..0xFFFFFFFF`
+inteiro seguro (`Number.isSafeInteger`) e recusa acima/`NaN`/fração/negativo
+antes de qualquer leitura — não há teto de 2 GiB. `web/portal/portal_upload.mjs`
+pré-hasheia, aborta sem `POST` se o sinal já estiver cancelado e envia
+`fetch(url, { method:'POST', body: file, headers: { [EXPECTED_HASH_HEADER]:
+digest } })` sem `Content-Length` manual, sem `Range`/retomada, sem
+`ReadableStream`/chunked: o browser calcula o framing do `File`. O hash do
+cliente é apenas expectativa; o servidor recomputa antes de publicar (fora deste
+slice). Nada disso usa Web Crypto, CDN, WASM ou import remoto.
+
+A dependência é vendorizada em `web/portal/vendor/noble-hashes/` a partir do
+tarball oficial `@noble/hashes` 2.4.0 (MIT): apenas o subconjunto ESM mínimo de
+SHA-256 (`sha2.js`, `_md.js`, `_u64.js`, `utils.js`) com imports relativos
+preservados, mais `LICENSE` e `PROVENANCE.txt` com URL, integridade
+`sha512-...` do registry, sha256 do tarball e sha256 de cada arquivo. Nenhum
+arquivo do pacote foi modificado e nada é servido por CDN.
+
+Testes host determinísticos em `tests/host/js/portal_hash.test.mjs` (Node 26
+ephemeral, não commitado): vetores SHA-256 conhecidos (vazio, `abc`, NIST de 56
+bytes) e com chunk 1; fronteiras de chunk (0/1/3/4/5/13) com contagem de
+`slice` e limite de uma chunk por leitura (arquivo fake lança se pedir mais);
+mesmo tamanho com 1 byte alterado gerando digest diferente; domínio
+`0..0xFFFFFFFF` aceito e `0x100000000` recusado **sem leitura**; execução em
+processo filho com `globalThis.crypto` removido (prova que não depende de Web
+Crypto); cancelamento durante o pré-hash (sem `POST` e sem novas leituras);
+arquivo inválido/leitura curta tipados; upload com stub de `fetch` verificando
+`body === file`, header com o hex minúsculo, ausência de `Content-Length`/
+`Range`/`duplex` e nome de header configurável. Rodar com
+`PORTAL_NODE=<node verificado> tests/host/js/run.sh` (faz `node --check` nos
+módulos e `node --test`). Não há alvo global/CMake para JS: o runtime é
+efêmero e o frontend ainda não é embarcado pelo servidor; nenhuma validação em
+PC/celular real, `fetch(File)`/`Content-Length` real, 2 GiB/4 GiB−1, Worker ou
+UI foi executada.
+
 ## Canal HTTP de comandos (LAN)
 
 `components/cyberdeck/include/apps/control/cyberdeck_control_protocol.{h,cpp}` é
@@ -708,7 +1387,31 @@ Hash e projeto/versao embutidos sao validados antes da ativacao; `--silent`
 mantem envio direto. O handler usa `OTA_WITH_SEQUENTIAL_WRITES` para apagar
 setores durante a chegada dos chunks, reduzindo janelas contínuas de flash que
 podem afetar o scanout DSI da PSRAM. O checkpoint OTA requer IP no novo boot em
-ate 30 s.
+ate 30 s. Owner para o portal (NEG-OWNER-OTA-01..03): `quiesce_for_portal(timeout_ms)`
+(fase 1, chamado pelo orquestrador; nao exposto por HTTP/serial/UI) publica o
+ fence `s_portal_fenced` **antes** de qualquer stop, faz os quatro
+handlers (`challenge`/`prepare`/`status`/`upload`) recusarem novas admissoes
+com 503 e conta handlers em voo (`handler_guard`/`s_active_handlers`). Se
+`phase == receiving`/`activating` ou houver handler ativo, espera ate o
+deadline **sem** setar `s_stopping` (upload/flash nunca sao cancelados) e
+devolve `ESP_ERR_TIMEOUT`; `s_reboot_path_active` (ativacao/rollback) recusa com
+`ESP_ERR_INVALID_STATE`. Sucesso exige `httpd_stop == ESP_OK`, `s_http ==
+nullptr` e zero handlers; falha de stop vira `s_sticky_fault` sticky e
+ `ESP_FAIL`. `start()` recusa depois do fence/sticky, inclusive sob
+ `s_http_mutex` para impedir que um start já iniciado ultrapasse o quiesce.
+ `s_portal_quiesce_verified` só recebe ACK após stop e zero handlers;
+ `resume_after_portal()` exige esse ACK, SD normal OPEN sem grant/falha,
+ listener ausente, zero handlers, nenhuma confirmação/upload pendente nem
+ sticky/reboot em voo. Invalida nonces/approval antes de levantar o fence
+ sob `s_http_mutex`; o dono do lifecycle precisa então chamar `start()`.
+ A retomada ainda não está ligada ao portal,
+e a falha de `httpd_stop` no rollback de registro parcial tambem marca o sticky
+em vez de ser ignorada. `stop()` normal continua setando `s_stopping` para
+abortar upload no caminho OFF, e `s_http` passou a ser protegido por
+`s_http_mutex` em start/stop/quiesce. As quatro rotas permanecem iguais e a
+politica de validacao/hash/versao nao mudou; `test_ota_contract.py` fixa fence,
+ordem, tracking de handlers, ausencia de cancelamento no quiesce, sticky de
+stop, recusa do start e o tracking de reboot/rollback.
 `cyberdeck_system_apps.cpp` registra o servico de rede; `app_main.cpp` confirma
 imagem `PENDING_VERIFY` somente depois do checkpoint normal. A ponte Serial-JTAG
 `cyberdeck_serial_bridge.cpp` fornece `ota.key` exclusivamente por USB para
@@ -1071,7 +1774,18 @@ devem ser revisitados contra o código vigente antes de cada implementação.
      comprovam INVALID_STATE pré-init, timeout sticky e rejeição de writers/
      readers posteriores; `TEST-EVENT-VPRINTF-FENCE` observa forwarding serial
      sem persistência e `TEST-EVENT-QUIESCE-FENCE` bloqueia `fread(events.txt)`
-     para provar lease ativa, timeout e retry sticky.
+     para provar lease ativa, timeout e retry sticky. Os cenários
+     `mount-when-open`/`fenced-mount` controlam a presença do handle SD no shim:
+     com o coordenador aberto e sem handle o logger tenta `bsp_sdcard_mount`
+     (controle negativo) e, com o coordenador drenado/CLOSED, não tenta montar
+     e mantém os registros no anel de memória. `ensure_sd_mounted` consulta
+     `cyberdeck_sd_io::global_fenced()` antes de qualquer acesso ao BSP SD.
+     Os cenários `text-read-open`/`text-read-fenced`/`text-read-inflight-quiesce`
+     cobrem F1: com o logger OPEN e SD não fenced, `event_log_text_size/read`
+     servem bytes; com o fence ativo (volume montado) `text_size` devolve 0 e
+     `text_read` devolve `ESP_ERR_INVALID_STATE` sem stat/fopen; e uma leitura em
+     voo mantém o lease de operação, fazendo `event_log_quiesce(20)` retornar
+     `ESP_ERR_TIMEOUT` até ela liberar e `quiesce` publicar CLOSED.
      O milestone não prova shutdown nem quiescência final. A matriz
        `tests/host/keymap/event_log_shim/event_log_shim.{h,cpp}` extrai os adapters
         host e oferece introspecção passiva de snapshots imutáveis da fila (handle,
@@ -1522,6 +2236,30 @@ continuam sendo renderizados pelos fluxos existentes.
   novas admissoes; `drain` espera pelo zero de leases ate deadline monotonico
   fora da secao critica; timeout mantem o gate em CLOSING e as leases ativas.
   O dono pode reabrir somente enquanto CLOSING.
+- O grant de portal (`portal_grant`/`portal_operation`, `issue_portal_grant`,
+  `revoke_and_drain`, `k_max_live_portal_grants`, `k_portal_grant_drain_timeout`)
+  e a unica admissao de SD com o coordenador CLOSED. E opaco e move-only (sem
+  copia, sem getter de owner/generation), emitido sob mutex somente quando o
+  fence owner e o mesmo que drenou, `active_leases()==0`, o estado e CLOSED e o
+  mount esta presente; caso contrario devolve `not_owner`, `not_drained`,
+  `mount_unavailable`, `revoked`, `already_active` ou `generation_exhausted`.
+  `acquire_operation` e a operacao em si falham em modo fechado/revogado, sem
+  tocar o VFS. A revogacao fecha a admissao antes de esperar as operacoes em
+  voo, e `timed_out` deixa a geracao aposentada (retry e recusa tipada), sem
+  reabrir o volume: o caminho de EXIT precisa reiniciar o aparelho. `reopen`
+  nao ressuscita grant algum; `acquire_global` continua vazio em CLOSED.
+- A revogacao e **sticky por ativacao**: depois de `revoke_and_drain`
+  (`drained`), de um `timed_out` ou do abandono do grant, `issue_portal_grant`
+  com o mesmo fence owner devolve `portal_grant_status::revoked` para sempre
+  nesse objeto; o flag nao e limpo pelo cleanup das operacoes em voo, pela
+  destruicao do grant, por falha de mount nem por
+  `record_persistence_failure`. So um coordenador novo (reboot) volta a emitir.
+  `release()` limpo continua nao terminal, e a reemissao depois dele e `ok`
+  (controle negativo contra sobre-aplicacao).
+- `portal_grant_authorized(const portal_grant&)` expoe apenas um `bool`: informa
+  se o grant pertence ao coordenador vinculado em `bind_global`. O grant segue
+  sem getters de owner/generation, sem conversao para inteiro, sem
+  serializacao e sem `coordinator*` na API publica.
 - `main/app_main.cpp` possui a unica instancia do coordinator durante a vida do
   processo e a injeta na recuperacao de sidecars, na UI, no shell local e no
   runtime de apps/editor. O editor adquire READ para open e uma unica WRITE para
@@ -1534,7 +2272,16 @@ continuam sendo renderizados pelos fluxos existentes.
   cat), a transacao de leitura/save do editor e a recuperacao de boot. A
   integracao READ do cat tem evidencia estrutural parcial; lifecycle/fence
   global permanece aberto.
-- `tests/host/keymap/test_sd_io_coordinator.cpp` cobre o contrato de leases/gate;
+- `tests/host/keymap/test_sd_io_coordinator.cpp` cobre o contrato de leases/gate
+  e o grant de portal: `static_assert` de nao-copiavel (grant e operation),
+  recusa em OPEN/CLOSING/`timed_out`/sem mount/fence owner errado, emissao
+  apenas em CLOSED pos-drain, cardinalidade derivada de
+  `k_max_live_portal_grants`, reissue so apos release, moved-from inerte,
+  grant estrangeiro/reusado recusado, revogacao que fecha admissao antes de
+  esperar a operacao e `reopen` que nunca ressuscita o grant; cobre tambem a
+  revogacao sticky (apos `drained`, `timed_out` e abandono o issue devolve
+  `revoked`, mesmo com `record_persistence_failure`) e a emissao por uma
+  instancia nova enquanto a antiga continua recusando.
   `test_sd_io_integration_contract.py` verifica a integracao e injecao. Os casos
   de gate fechado para `ls`, `cd` e `cat` ficam em `test_local_shell.cpp`.
   `test_ssh_output_gap.py` e `test_prompt_behavior.py` incluem ajustes de link
@@ -1655,10 +2402,88 @@ Ordem relevante de inicializacao:
 
 ### Lifecycle Wi-Fi (Etapa 5)
 
+Owner SD do portal (NEG-OWNER-WIFI-01..04): `wifi_mgr_quiesce_sd_for_portal(timeout_ms)`
+(hook interno; nao exposto por HTTP/serial/UI) delega o estado sticky ao núcleo
+compartilhado `portal_predrain` em `cyberdeck_wifi_persistence_coordinator.{h,cpp}`.
+`begin(epoch)` publica a baseline antes do fence; `fenced()` bloqueia novos produtores (`on_got_ip` nao enfileira,
+`wifi_mgr_connect` recusa) e impede `rollback()` do worker durante o handoff
+(fila pendente preservada, credenciais nao apagadas). O drain roda sob o
+`s_wifi_event_mutex` existente: com o mutex tomado os pumps de producer/persist
+nao estao ativos e a funcao pura `evaluate_portal_handoff` decide
+`clean`/`draining`/`network_changed` a partir de pending de producer/persist/
+retry/queue, retry armado e epoca de associacao/IP; `s_network_epoch` e
+incrementado em STA_CONNECTED/GOT_IP/LOST_IP/DISCONNECTED e qualquer mudanca
+durante o handoff marca `portal_predrain::network_changed()` e devolve
+`ESP_ERR_INVALID_STATE` (nunca ACTIVE). Sem pending e com epoca estavel a funcao
+marca `portal_predrain::pumps_allowed()==false` sob o mesmo lock (só entao `wifi_storage_*`
+recusa writes com `ESP_ERR_INVALID_STATE`, embora o drain anterior ainda possa
+gravar); timeout devolve `ESP_ERR_TIMEOUT`. Nunca chama `wifi_mgr_stop`, nao
+desliga radio/Hosted e nao limpa credenciais; a fila nao e zerada sem ACK.
+Opcao B1 (NEG-WIFI-B1-01..03; substitui o admission/capability da Opcao A,
+removido): durante o gate SD **OPEN**, `wifi_mgr_quiesce_sd_for_portal` publica
+`portal_predrain::begin` sob o mesmo `s_wifi_event_mutex` dos produtores e sela a
+janela fila-vazia->`begin_close` com o fence + epoca; `on_connected` (STA_CONNECTED),
+`on_got_ip`, reconnect/`wifi_mgr_connect` e `on_retry_timer` sao cercados
+(apos o fence so registram `network_changed`, nunca enfileiram save).
+O `wifi_event_worker` existente continua drenando producer/persist/retry ate
+ACK/zero pending; `on_retry_timer` tambem e gated por `portal_predrain::pumps_allowed()`
+(so os pumps/retry de persistencia congelam) e `on_connected`/`on_got_ip`/
+`wifi_mgr_connect`/`rollback` sao cercados pelo fence. Leitura fora do lock e
+apenas hint: `rollback()` e `on_retry_timer()` rechecam fence/freeze e a
+pendencia **sob `s_wifi_event_mutex`** imediatamente antes de mutar o estado
+(um freeze publicado durante a espera vence a checagem externa), e os pumps
+producer/persist so rodam no mesmo lock com `!frozen`; `on_got_ip`/`on_connected`
+e `disconnect` ja checam dentro do lock. Quando
+`portal_predrain::observe` (decisor `evaluate_portal_handoff`, connected/IP,
+epoch e pending snapshot sob o mutex) da `clean`, o helper congela sticky e
+**so os pumps** de persistencia param — scan, SNTP, notify, estado e
+radio/net_worker continuam. O freeze é **sticky durante cada ativação**: nenhuma
+chamada de predrain o zera; somente o ACK explícito de saída após HTTP parado
+e SD reaberto permite `resume_after_portal`. A primeira chamada grava `fenced_epoch` e sela a janela
+fila-vazia->close, e chamadas repetidas
+retornam `clean` somente com a mesma epoca e sem pending (caso contrario
+`ESP_ERR_INVALID_STATE`/network-changed), sem esperar e sem descongelar. Erro/
+timeout preserva pending, mantem o fence e devolve
+`ESP_ERR_TIMEOUT`/`ESP_ERR_INVALID_STATE` (sem freeze/grant). `wifi_storage_*` usa apenas leases comuns do coordenador SD: com
+o gate CLOSING/CLOSED, mount/read/write do sink **e** de qualquer caller externo
+sao negados (sem excecao por caller); `wifi_mgr_portal_external_sd_writes_blocked`
+consulta `cyberdeck_sd_io::global_fenced()`. Nao ha `wifi_mgr_stop`, teardown de
+radio/Hosted nem wipe de credenciais. O consumidor de portal/ACTIVE
+(`NEG-WIFI-B1-04`) nao existe: **ACTIVE permanece BLOQUEADO** e nao ha claim de
+isolamento fisico completo. O núcleo compartilhado é exercitado junto ao
+`persistence_coordinator` real em `test_wifi_persistence_coordination.cpp`:
+barreira mantém o sink em voo sob o mutex enquanto o predrain aguarda, provando
+ACK/zero pending antes do freeze (`TEST-PORTAL-WIFI-COORD-SEAM-01`); regressões
+preservam falha com retry pending (`...-01`), epoch sticky (`...-03`) e deadline
+de ticks com wrap (`...-04`). Isso não executa o TU ESP/FreeRTOS
+`wifi_mgr.cpp`, APIs de rádio ou binding do handoff.
+
 `wifi_mgr_start()`/`wifi_mgr_stop(timeout_ms)` em
-`components/cyberdeck/src/apps/wifi/wifi_mgr.cpp` usam estados explícitos e
-join cooperativo/quarentena para `wifi_event_worker` e `net_worker`; o system
-app usa `stop_wifi()` com orçamento de 8000 ms. O contrato estrutural fica em
+`components/cyberdeck/src/apps/wifi/wifi_mgr.cpp` delega ao seam único `cyberdeck_wifi_lifecycle::lifecycle`, conduzido pelos runners puros `cyberdeck_wifi_stop_runner` e `cyberdeck_wifi_start_runner`; o manager monta portas sem duplicar a sequência. Stop preserva deadline compartilhado e retry por fase provada. Start/rollback usa `k_max_budget_ms` (10.000 ms) para esperas controladas, e rollback consome o saldo da mesma operação; timeout/erro retém recursos em quarentena, sem retry automático nem reboot. O settle do rail é cobrado; APIs Hosted/ESP sem timeout/ACK verificável ficam fora da alegação de prazo. `xQueueReset` é verificado antes de resume/notify; falha aborta sem sucesso/publicação. Os dois workers usam join cooperativo/quarentena; o system
+app usa `stop_wifi()` com orçamento de 8000 ms. O bloco de invalidação
+(tokens/timers/handlers) é IDEMPOTENTE e roda também no retry do stop, porque um
+`wifi_mgr_start` que falhou no join deixa handlers/timers vivos. Qualquer
+quarentena do stop/rollback publica a fase provada em `stop_pending`
+(`worker_join_pending` no rollback e no join do stop, `listener_quiesce_pending`
+depois do join provado) e o stop só grava `s_started = false` no caminho de
+sucesso, imediatamente antes de `lifecycle = stopped`. W-retry (2026-11-29): o stop
+normal tem UM deadline global (`remaining_ms` sobre `esp_timer_get_time`) que
+cobre o join dos workers (sem display lock) e o `listeners().quiesce_dispatch()`
+com o saldo restante (hook `listener_now_us` = `esp_timer_get_time`); os 4 slots
+do registry, o `state_listener_mutex` e a `state_callback_queue` são RETIDOS
+(nunca há `listeners().reset()` no stop/rollback) e nenhum teardown/wipe roda
+antes do ACK. Falha registra a fase provada em `stop_pending`
+(`worker_join_pending` quando o join não fechou, `listener_quiesce_pending`
+quando o join já foi provado), mantém `lifecycle=quarantined` e devolve
+`ESP_ERR_TIMEOUT` (nunca `stopped`); um novo stop bounded retoma só essa fase
+(quarentena sem fase = TIMEOUT) e o retry com o join provado não repete o join.
+`wifi_mgr_start` descarta o snapshot coalescido (`xQueueReset`) antes de reabrir
+a admissão após radio/workers prontos, sem re-registro (os slots sobreviveram);
+falha do reset/resume aborta pelo start runner, sem notify/OK. Snapshot antigo não é entregue no
+restart. Start em `stopping`/`quarantined` segue negado. Cobertura:
+`test_wifi_state_callback_remove_contract.py` (registry/UI fail-closed) e os
+harnesses `test_wifi_stop_runner`/`test_wifi_start_runner` (TUs reais + seam).
+O contrato estrutural fica em
 `tests/host/keymap/test_wifi_mgr_lifecycle_contract.py` e é integrado ao
 Makefile host. Seus cenários `TEST-DIAG-WIFI-*` verificam que logs de
 instrumentação cercam as chamadas existentes de Hosted/Wi-Fi, preservam
@@ -1706,8 +2531,13 @@ pecas:
   entrega agendada pela porta de plataforma
   `platform/display/cyberdeck_ui_post::post` (o TU de app nao inclui LVGL nem
   `esp_lvgl_port`, requisito de TEST-WM-05). Teardown invalida callbacks ja
-  enfileirados e faz join; o lease e o que mantem a varredura segura durante o
-  fechamento do SD (nenhum stage novo no poweroff).
+   enfileirados e faz join; o lease e o que mantem a varredura segura durante o
+   fechamento do SD (nenhum stage novo no poweroff). `pause_for_portal`
+   fecha a admissão e faz join limitado sem aplicar o shutdown permanente de
+   `quiesce`; `start` e `enqueue` recusam enquanto pausado (com segunda
+   checagem sob mutex). `resume_after_portal` só libera a pausa quando task,
+   fila e callback estão ausentes e o gate SD normal voltou; a UI ainda deve
+   reiniciar o worker. O binding de produção desse par ainda está pendente.
 - `components/cyberdeck/include/platform/display/cyberdeck_ui_post.h` +
   `src/platform/display/cyberdeck_ui_post.cpp`: porta estreita de despacho para a
   task do display. A interface nao expoe tipo LVGL (`callback` + payload opaco) e
@@ -2449,7 +3279,7 @@ de que `"space"` mantem o mapeamento anterior) e
 | Arquivo | Simbolos/funcao | Papel |
 | --- | --- | --- |
 | `tests/host/keymap/test_shell_session.cpp` + `tests/host/keymap/test_shell_help.cpp` + `tests/host/keymap/test_shell_help_contract.py` + `tests/host/keymap/help_traceability.md` + `tests/host/keymap/shim/esp_err.h`, `shim/esp_wifi_types.h`, `shim/freertos/FreeRTOS.h` | `test_shell_help`, `test_shell_help_contract`; REQ-HELP-01..05 | Testa `handle_key`/`execute_line`/insercao de texto com um `host` falso: edicao e historico, comandos locais, portas de tela/Wi-Fi/bateria/log/SSH, tokens de conexao, passe com varios newlines, buffer de passkey e `help` dinamico via runtime real (eco `/$ help`, saida completa exata e ordenacao legacy/app, tags, manifests registrados incluindo lifecycle parado, omissao sem command, deduplicacao, precedencia legacy e ordem deterministica). `test_shell_help.cpp` cobre `<comando> help` para comandos legacy e manifests de app, incluindo desconhecido, sem execução/despacho, preservação da ajuda geral e flags; rastreia `REQ-HELP-DETAILS`. `test_shell_help_contract.py` reconcilia a registry real de 19 apps e manifests reais com fixtures/goldens comportamentais: dez apps com commands, oito serviços sem commands, wiring e uso declarado; é inspeção estrutural, não execução do firmware. `help_traceability.md` mapeia REQ-HELP-01..05 para cenários e evidências. Ambos os alvos estão no agregado `test`; os shims sao minimos e nao espelham logica de producao. |
-| `components/cyberdeck/src/platform/display/cyberdeck_ui.cpp` | `cyberdeck_ui_init`, `cyberdeck_ui_deinit`, `cyberdeck_keyboard_input`, `shell_session_host`, `compose_console_line`, `get_rendered_output`, `render_terminal`, `local_key`, callbacks de SSH/Wi-Fi/BLE/cat, `refresh_battery_status` | Fachada LVGL 9: constrói e atualiza widgets, usa as APIs dedicadas `lv_obj_set_hidden`/`lv_obj_set_scroll_chain` para visibilidade e rolagem, mantém o pump de eventos e renderiza, mas não decide o que cada tecla faz. O estado de sessão (linha/cursor, histórico, SSID pendente, chave SSH pendente, buffer de passkey) e o roteamento de teclas/comandos vivem em `cyberdeck_shell_session::session`; a UI implementa a interface `host` (output, BLE, Wi-Fi, SSH, cat, shell local) e traduz `lv_key_t` para `cyberdeck_shell_session::key`. A construção visual do header e do terminal contínuo/teclado fica nos componentes `cyberdeck_header_view` e `cyberdeck_terminal_view`; a fila de entrada física fica no dispatcher `cyberdeck_keyboard_dispatch`; o pump de eventos BLE (`on_ble_event`/`process_ble_events`/`ble_submit_actions`) permanece na UI e delega o agendamento background ao `cyberdeck_ble_background::scheduler`. O scrollback fica no modelo UTF-8 bounded `cyberdeck_terminal_scrollback::model`; a view envia somente uma janela limitada aos slots de linha reutilizáveis e compõe scrollback, prompt/editor e cursor na mesma superfície. O textarea permanece oculto como alvo do teclado virtual e não duplica estado visual. Saída SSH marca repaint pendente e é coalescida pelo timer LVGL de 100 ms; caminhos interativos continuam com flush imediato. Os eventos SSH usam slots de armazenamento estático fora da stack, contadores de descarte saturantes separados para dados e estados e geração para descartar eventos stale; a geração esperada é invalidada no teardown. Callbacks SSH apenas publicam eventos e não adquirem lock direto do display. Init possui 13 fases de aquisição fail-closed, rollback em falhas parciais e 9 timers LVGL cancelados no teardown antes da árvore; o init é idempotente. O worker de exportação do survey e suas filas bounded de capacidade 1 têm lifecycle app-lifetime e são preservados no teardown/reinit; a task usa stack 8192 e não retém ponteiros de UI/controller. Completion fica na fila até o pump LVGL consumi-la e é aplicada pelo controller somente ao token correspondente; busy mantém nova admissão fechada enquanto a completion não for consumida. Payload/path são limpos após uso ou falha. |
+| `components/cyberdeck/src/platform/display/cyberdeck_ui.cpp` | `cyberdeck_ui_init`, `cyberdeck_ui_deinit`, `cyberdeck_keyboard_input`, `shell_session_host`, `compose_console_line`, `get_rendered_output`, `render_terminal`, `local_key`, callbacks de SSH/Wi-Fi/BLE/cat, `refresh_battery_status` | Fachada LVGL 9: constrói e atualiza widgets, usa as APIs dedicadas `lv_obj_set_hidden`/`lv_obj_set_scroll_chain` para visibilidade e rolagem, mantém o pump de eventos e renderiza, mas não decide o que cada tecla faz. O estado de sessão (linha/cursor, histórico, SSID pendente, chave SSH pendente, buffer de passkey) e o roteamento de teclas/comandos vivem em `cyberdeck_shell_session::session`; a UI implementa a interface `host` (output, BLE, Wi-Fi, SSH, cat, shell local) e traduz `lv_key_t` para `cyberdeck_shell_session::key`. A construção visual do header e do terminal contínuo/teclado fica nos componentes `cyberdeck_header_view` e `cyberdeck_terminal_view`; a fila de entrada física fica no dispatcher `cyberdeck_keyboard_dispatch`; o wrapper físico `cyberdeck_keyboard_input` tem declaração apenas no header privado `platform/input/cyberdeck_keyboard_physical_input.h`, incluído somente por `main/app_main.cpp` (serial/`/control`/HTTP usam `cyberdeck_keyboard_submit_reporting`, origem remota); o pump de eventos BLE (`on_ble_event`/`process_ble_events`/`ble_submit_actions`) permanece na UI e delega o agendamento background ao `cyberdeck_ble_background::scheduler`. O scrollback fica no modelo UTF-8 bounded `cyberdeck_terminal_scrollback::model`; a view envia somente uma janela limitada aos slots de linha reutilizáveis e compõe scrollback, prompt/editor e cursor na mesma superfície. O textarea permanece oculto como alvo do teclado virtual e não duplica estado visual. Saída SSH marca repaint pendente e é coalescida pelo timer LVGL de 100 ms; caminhos interativos continuam com flush imediato. Os eventos SSH usam slots de armazenamento estático fora da stack, contadores de descarte saturantes separados para dados e estados e geração para descartar eventos stale; a geração esperada é invalidada no teardown. Callbacks SSH apenas publicam eventos e não adquirem lock direto do display. Init possui 13 fases de aquisição fail-closed, rollback em falhas parciais e 9 timers LVGL cancelados no teardown antes da árvore; o init é idempotente. O worker de exportação do survey e suas filas bounded de capacidade 1 têm lifecycle app-lifetime e são preservados no teardown/reinit; a task usa stack 8192 e não retém ponteiros de UI/controller. Completion fica na fila até o pump LVGL consumi-la e é aplicada pelo controller somente ao token correspondente; busy mantém nova admissão fechada enquanto a completion não for consumida. Payload/path são limpos após uso ou falha. |
 | `components/cyberdeck/include/apps/shell/cyberdeck_shell_session.h`, `components/cyberdeck/src/apps/shell/cyberdeck_shell_session.cpp` | `cyberdeck_shell_session::session`, `cyberdeck_shell_session::host`, `session::execute_line`; REQ-SURVEY-01..02,06,08 / AC-01..02,06,08 | O app de console `cyberdeck.wifi.shell` decide os comandos de survey (a sessão apenas encaminha a linha pelo dispatcher): duração 10–120 s (default 30), início exclusivo, cancelamento, bloqueio de `wifi search` durante amostragem, aviso de impacto potencial na conexão e exportação com confirmação separada para IDs masked (default) ou unmasked. Efeitos passam pelas portas `host` da UI. O controller rejeita solicitação nova enquanto um job está ativo sem substituir a confirmação existente; falhas de job admitido encerram estado somente para o token atual. O catálogo puro `cyberdeck_shell_help.h` formata comandos legacy em ordem com tags `[terminal]`, usage/descrição e parâmetros explicados em linhas próprias; entradas dinâmicas `[app]` seguem ao fim sem duplicar comandos legacy e usam cabeçalho próprio com descrição indentada na linha seguinte. `help` sem argumento mantém esse catálogo; `<comando> help` resolve primeiro o catálogo legacy e depois comandos declarados em manifests registrados, mostrando apenas metadados disponíveis (nome, ID, versão, descrição) sem iniciar app nem despachar comando; não resolvido gera erro explícito. `-h`/`--help` permanecem no dispatch existente. `test_shell_session.cpp` cobre parsing/fluxo shell e permanece no alvo `test_shell_session` e agregado `test`. |
 | `components/cyberdeck/src/platform/display/cyberdeck_header_view.cpp`, `components/cyberdeck/include/platform/display/cyberdeck_header_view.h` | `cyberdeck_header_view::view` | Componente visual do header: cria a grade 30/40/30 e os widgets Bluetooth, Wi-Fi e bateria; recebe a versão canônica de `esp_app_desc_t::version`, valida três segmentos decimais sem zero-padding, bounded pelo descriptor e pelo buffer do título e mostra `CYBERDECK5 <version>` com clipping controlado no slot de 30%; aplica exatamente `cyberdeck_font` monoespaciada aos labels de título, relógio, Bluetooth e bateria, mantendo a métrica/line-height compartilhada. A bateria possui três labels — ícone, percentual base e overlay do percentual — e o overlay usa a mesma fonte, é ignorado pelo flex layout e deslocado 1 px para emulação real de negrito; acompanha texto/visibilidade sem alterar fonte, estados, ordem semântica ou geometria; usa `lv_obj_set_hidden` para ocultação e desativa rolagem; recebe somente estado/presentation já resolvidos e não conhece serviços, NVS, I2C ou modelos BLE/Wi-Fi. O botão de música (26x36, transparente, callback `dispatch_music_action`) mantém a centralização e o mesmo `cyberdeck_font`, mas desenha o glifo ASCII `>` porque `LV_SYMBOL_PLAY` (U+F04B) está fora da cobertura e aparecia como caixa; como o tema default é light, ele zera `radius`, `outline_width`, `shadow_width` e `shadow_opa` para não pintar a cápsula cinza em volta do glifo. Rastreia `REQ-HEADER-FONT-01..03`/`AC-HEADER-FONT-01`. |
   | `components/cyberdeck/src/platform/display/cyberdeck_terminal_view.cpp`, `components/cyberdeck/include/platform/display/cyberdeck_terminal_view.h` | `cyberdeck_terminal_view::view`, `cyberdeck_terminal_view::callbacks`, `view::render`, `view::toggle_cursor`, `view::deinit`, `view::begin_touch`, `view::scroll_from_touch`, `view::viewport_capacity` | Componente visual do terminal e teclado virtual: cria uma superfície contínua com labels reutilizáveis, calcula reflow UTF-8 bounded, quebra palavras longas somente em fronteiras de codepoint e mantém cada label dentro da largura disponível, além de manter offset de scroll por linhas com clamp ao viewport. `render(text,cursor_byte)` posiciona um overlay de bloco piscante pelo avanço da fonte `cyberdeck_font`, seguindo as mesmas métricas de reflow e fronteiras UTF-8; sobre glyph inverte as cores e no fim ocupa o espaço seguinte. O cursor só pisca quando sua posição está dentro da janela visível; ao navegar scrollback é ocultado e o repaint preserva seu byte para reposicioná-lo ao voltar ao bottom. `deinit` encerra o timer de blink antes da destruição da view. Gesto vertical de pointer/touch na superfície navega o offset; o estado inicia e permanece ancorado no fim quando já estava no fim, e nova saída afastada preserva a posição até o clamp seguro. O textarea fica oculto e serve apenas como alvo LVGL do teclado virtual; toque no terminal não escreve nem altera o foco de edição. `term.dump` não passa por esta janela visual. `test_display_views.cpp` identifica o overlay por estilo e a linha editável por texto explícito (sem auto-comparação do cursor), cobrindo scroll/blink, fonte `cyberdeck_font`, retorno à posição correta, UTF-8/reflow e remoção do timer; `TEST-CURSOR-05` rastreia `REQ-LAT-04` (`TEST-LAT04-08/09`). `test_lat03_contract.py` e `test_lat04_contract.py` mantêm os contratos estruturais da superfície e do cursor. |
@@ -2462,20 +3292,29 @@ de que `"space"` mantem o mapeamento anterior) e
 `TEST-VERSION-01..05` no mesmo `test_display_views` exercita a API real `esp_app_get_description()` via shim: aceita `1.0.0`, `100.0.0` e o máximo visual `1000.0.0`; rejeita `10000.0.0`, formato/zero-padding inválidos e descriptor sem NUL. Mede o avanço dos glifos contra o limite de 216 px derivado de 720 px × 30%; o shim usa avanço 11 px/glyph (176 unidades LVGL de 1/16), enquanto firmware usa as métricas compiladas da fonte física.
 O clipping do label continua sendo a proteção gráfica LVGL, não uma política para versões longas: a view rejeita a versão antes de criar widgets quando o texto integral excede o slot mínimo.
 | `tests/host/keymap/test_display_views.cpp` | TEST-FOOTER-01..03 | Complementa as relações geométricas do footer musical com oráculo numérico independente: 696x1203 portrait, 1256x643 landscape e retorno a portrait após resize. Dimensões menores que 66 px não são tratadas como suportadas. |
-| `components/cyberdeck/src/platform/input/cyberdeck_keyboard_dispatch.cpp`, `components/cyberdeck/include/platform/input/cyberdeck_keyboard_dispatch.h` | `cyberdeck_keyboard_dispatch::dispatcher` | Infraestrutura de entrada física: copia snapshots, mantém fila bounded de capacidade 8, serializa enqueue/rollback com mutex, agenda processamento no contexto LVGL e desperta explicitamente a task do port após o agendamento; não interpreta comandos nem conhece sessões da UI. |
-| `tests/host/keymap/test_keyboard_dispatch.cpp` + `tests/host/keymap/shim/full/` | `test_keyboard_dispatch` | Exercita o dispatcher host com shims completos de LVGL/FreeRTOS: callbacks ficam agendados ate o pump, wake explicito e FIFO sao observados, a capacidade 8 descarta o nono evento sem duplicacao, rollback de falha do `lv_async_call` preserva sobreviventes e `stop` libera pendentes sem double-free (ASan/UBSan). |
+| `components/cyberdeck/src/platform/input/cyberdeck_keyboard_dispatch.cpp`, `components/cyberdeck/include/platform/input/cyberdeck_keyboard_dispatch.h`, `components/cyberdeck/include/platform/input/cyberdeck_keyboard_dispatch_physical.h` | `cyberdeck_keyboard_dispatch::dispatcher`, `event_origin`, `pending_info`, `drain_result`, `submit_physical` | Infraestrutura de entrada: copia snapshots, mantém fila bounded de capacidade 8, serializa enqueue/rollback com mutex, agenda processamento no contexto LVGL e desperta explicitamente a task do port após o agendamento; não interpreta comandos nem conhece sessões da UI. D1 adiciona `submit_result`/`delivery_result`/`submission` (token monotônico não nulo, wrap que nunca reutiliza e falha fechada), `set_remote_admission(hook)` chamado sob o mutex da fila **antes** de alocar/enfileirar e de novo imediatamente antes de invocar o handler (recheck; `denied_fenced` sem handler), `wait_delivered(token, timeout_ms)` sticky e bounded por token sem reenvio, `delivery_of(token)` e dreno que finaliza cada token remoto como `cancelled`; a API legada bool (`submit_reporting`/`wait_delivered`) permanece intacta para serial/HTTP atuais. Nenhum caminho usa LVGL/lock de display. K/D2b-2a: `stop(timeout_ms) -> stop_result{ack,timeout,invalid}` publica `s_admission_closed` (atomico) ANTES de QUALQUER espera de mutex/tempo — submits passam a `unavailable` sem ticket/async e ha recheck sob o mutex contra a corrida; o caminho tipado nao usa `portMAX_DELAY`: um deadline monotonic unico (`xTaskGetTickCount`) limita a aquisicao do mutex e o poll, saldo zero falha fechado, e lock expirado => `timeout` retendo fila/tickets/eventos/mutex + `s_stop_pending` (start negado ate retry ACK); `invalid` (sem sessao e sem stop pendente) nao fecha a admissao, conta o handler em voo em `s_inflight` (incrementado sob o mutex logo apos liberar o ticket e decrementado so no retorno) e espera bounded por in-flight + fila; `ack` drena/finaliza tokens como `cancelled`, apaga a fila e libera o handler UMA vez; `timeout` retem fila/tickets/eventos/mutex e marca `s_stop_pending`, proibindo `start` ate um retry ACK (`invalid` = nada iniciado e nenhum stop pendente). O overload `void stop()` legado (UI ainda nao migrada) usa o budget de 1000 ms e ignora o resultado; o mutex segue vivo entre sessoes para callbacks stale validarem tickets. | A origem é por evento e atribuída pelo dispatcher, nunca por parâmetro: `physical` só existe em `submit_physical` (declarado no header privado, com o wrapper físico `cyberdeck_keyboard_input` como único chamador de produção) e `remote` vem de `submit_reporting`/alias `submit` (serial, /control, HTTP). O consumidor assíncrono repassa `event_origin` para `on_keyboard_event` sem mudar o comportamento normal. `drain_remote_pending()` remove somente eventos remotos, libera os tickets e completa entregas reportadas (acorda `wait_delivered`), preservando eventos físicos enfileirados inclusive Enter/Esc do modal; `pending()` expõe total/physical/remote sem consumir a fila. |
+| `components/cyberdeck/include/apps/portal/cyberdeck_portal_click_gate.h`, `components/cyberdeck/src/apps/portal/cyberdeck_portal_click_gate.cpp` | `cyberdeck_display_click::click_at`/`tap_target` + `cyberdeck_portal::click_gate::gate` | D2a/D2b-1: o platform/display (`cyberdeck_serial_click_injector.{h,cpp}`) possui o lock do display e o estado de prova (`s_resume_proof` protegido por `s_resume_mutex`, `s_resume_ready` atomico; ordem display->resume); o stop normal usa `pause_admission()`/`pause_for_serial_stop(remaining)` (pausa reversivel; join fora do lock; cancela sob lock bounded; proof so com registry vazio + `in_flight==0`), `resume_after_serial_start()` consome a prova antes de qualquer falha e so reabre com start `running` + registry/in-flight limpos, e `discard_resume_proof()` invalida em start falho/shutdown; o poweroff usa `close_admission()` + `bridge_quiesce_for_shutdown`/`quiesce_for_shutdown` sticky (retem+quarentena o ambiguo; true so com drain provado) e nunca reabre; `bridge_stop` normal e reversivel e nao publica fence; o lookup do alvo, o job/ticket, o `LV_EVENT_DELETE` e o envio sintetico; o app serial passa SO coordenadas/texto e recebe `scheduled/fenced/backpressure/internal/not_found`, reportando `ok:true` apenas em `scheduled`. Gate puro (D2): tickets monotonos com cap 4, `schedule` nega fenced/backpressure antes do LVGL, `enter` recheca fence/ticket sob o mutex e incrementa in-flight, `exit` decrementa/sinaliza, `arm` publica fenced e espera in-flight==0 sem lock LVGL (timeout sticky); `LV_EVENT_DELETE` invalida o ticket antes de qualquer uso do ponteiro; registry app-lifetime bounded (mesmo cap) + `cleanup_click_job` idempotente (remove o cb só com alvo vivo, cancela o ticket em todo terminal, free 1x) e `quarantine()` sticky quando um alvo é deletado antes do callback consumir (arm futuro falha fechado). Toque fisico no modal nao passa por ele. Testes D2b-1: `test_portal_click_gate` cobre pause/prove_clean/resume, proof default/stale/dirty, epochs stop-before-resume/resume-before-stop e arm/quarantine sticky; `test_portal_input_fence_contract` cobre os 9 RED D2b-1 (assinatura, proof armazenado/consumido/invalidado, resume so no sucesso, start falho descarta, race do proof sob lock), a retry `running`, o precheck paused/no-proof, a geracao de lifecycle do proof/`task_finished`, o start usando `pending_generation()` (prova do stop, getter sob `s_resume_mutex`) e o rollback stopping+handle; `test_serial_lifecycle_contract`/`test_poweroff` cobrem o wiring do stop normal e da API irreversivel de poweroff. |
+| `tests/host/keymap/click_injector_harness/{Makefile,test_click_injector_harness.cpp,shim/lvgl.h,shim/bsp/esp-bsp.h,shim/esp_timer.h,shim/freertos/*}` | injector real + shims host | Harness determinístico que compila o TU real `cyberdeck_serial_click_injector.cpp` com `-DESP_PLATFORM` e fake LVGL/FreeRTOS/esp_timer/bsp lock: fila async queued/running, `lv_async_call_cancel` OK/INVALID, delete por widget, lock controlável e sem sleeps. Cobre cap4, fence/pending recusa, delete durante click sem UAF/quarentena falsa, stop normal pause/drain/resume, lock timeout/ambiguo retém, epoch/geração e shutdown sticky; ASan/UBSan (`-fno-sanitize-recover=undefined`). Não prova FreeRTOS/USB/device. |
+| `components/cyberdeck/include/apps/portal/cyberdeck_portal_input_fence.h`, `components/cyberdeck/src/apps/portal/cyberdeck_portal_input_fence.cpp`, `components/cyberdeck/include/apps/portal/cyberdeck_portal_input_fence_ui.h` | `cyberdeck_portal::input_fence::policy`, `source`, `decision`, `cyberdeck_ui_portal_input_fence` | Política compartilhada de entrada: após `arm()` nega eventos remotos e aceita físicos apenas durante confirmação; timeout mantém o bloqueio. `resume_after_restore(restored)` depende de ACK externo e não prova restauração sozinho. UI e control server compartilham a instância; `reserve_remote(commit)` lineariza a admissão da fila com `arm()`. A entrada interna da UI arma o fence de teclado, pausa cliques sintéticos, drena remotos e exige `pause_for_serial_stop` (prova reversível de jobs/callbacks sob budget) antes de reportar sucesso. Falha mantém entrada/cliques fechados; o stop serial posterior deve juntar sua task e renovar o proof antes do futuro start. `k_arm_allowed=false` ainda impede chamadas em produção: a tela física Fechar e o lifecycle de restauração não estão ligados. `test_portal_input_fence_contract.py` fixa ordem/recusa e o click injector tem harness próprio. |
+| `tests/host/keymap/test_keyboard_dispatch.cpp` + `tests/host/keymap/shim/full/` + `tests/host/keymap/shim/dispatch_real/freertos/` | `test_keyboard_dispatch` | O alvo inclui `shim/dispatch_real` ANTES de `shim/full` (mutex/timed_mutex, semáforo binário com condvar, fila thread-safe e tick atômico) para não mascarar concorrência; os demais alvos seguem no shim no-op. Exercita o dispatcher host com shims de LVGL/FreeRTOS: callbacks ficam agendados ate o pump, wake explicito e FIFO sao observados, a capacidade 8 descarta o nono evento sem duplicacao, rollback de falha do `lv_async_call` preserva sobreviventes e `stop` libera pendentes sem double-free (ASan/UBSan). Origem por evento (physical via header privado, remote via `submit_reporting`/alias) é propagada até o callback, e o dreno seletivo descarta somente remotos completando tickets reportados e preservando o Enter/Esc físico (NEG-INPUT-FENCE-01/02/04); D1 exercita hook de admissão injetado (negação antes da fila e recheck in-flight), tokens por evento (dreno/entrega/timeout/isolamento), token 0/wrap/esgotamento e preserva FIFO físico; `test_keyboard_input_contract.py` valida o single caller físico, os wrappers remotos e a ausência de origem como parâmetro público. Com o fake real, cobre `delivery_of==busy`/wait bounded com hook segurando o mutex, deny×submit sob o mutex, drain seguido de async stale (permanece `cancelled`) e handler in-flight fora do lock (pending→delivered, sem deadlock). K: stop tipado `ack/timeout/invalid`; admissao fechada ANTES da espera e recheck do submit sob o mutex; `stop` usa somente aquisicao timed com o saldo do deadline (sem portMAX no typed), zero budget falha fechado, tick `now-started` unsigned; `s_inflight` incrementado antes de liberar o ticket e decrementado em todos os caminhos; timeout retem fila/tickets/eventos/mutex e `start` falha ate retry ACK; stale async apos ACK nao dereferencia evento/fila; testes K de fila fisica/remota, callback stale, mutex retido, `stop(0)` e retry ACK passam; TSan do alvo 0. UI ainda usa `void stop()` legado sem propagar timeout; migracao/display lock/ESP/device pendentes (K UI/ESP), sem aprovacao. |
 | `components/cyberdeck/include/platform/display/cyberdeck_ui.h` | API publica da UI, `cyberdeck_ui_term_dump` | Contrato usado por `app_main`, pelo driver de teclado e pela ponte Serial-JTAG; o dump textual encapsula o lock de display bounded sem expor LVGL. |
 | `components/cyberdeck/include/apps/wifi/cyberdeck_wifi_survey_export_controller.h`, `src/apps/wifi/cyberdeck_wifi_survey_export_controller.cpp` | `cyberdeck_wifi_survey_export::controller`, `port`; REQ-SURVEY-06/07, AC-SURVEY-06/07 | Controller de produção é fonte das transições de confirmação, admissão, token/job, start único e completion/publication; a porta estreita admite e libera o gate após aceitação. Falhas de admissão preservam confirmação; expiry a consome. O worker e fila FreeRTOS reais são adapter em `cyberdeck_ui.cpp`; persistência permanece no backend existente. |
 | `components/cyberdeck/src/platform/display/cyberdeck_ui.cpp` | `shell_session_host::wifi_survey_export`, `survey_export_queue_port`, `wifi_survey_export_worker`, `process_wifi_survey` | UI delega confirmação/admission/job ownership/start/completion ao controller; adapter só enfileira job real no worker persistente bounded cap 1 e dá start gate após controller aceitar. Worker de app-lifetime não acessa controller nem UI, executa persistência com stack 8192 e publica completion bounded até o pump após reinit; token protege a aplicação do resultado. Filas/worker são explicitamente preservados no teardown; busy mantém admissão fechada até completion ser consumida. Payload/path do port, job e resultado são zerados após uso ou falha. Criação da task sem memória rejeita export sem usar stack menor. I/O fica no worker e backend. |
 | `components/cyberdeck/src/platform/display/cyberdeck_font.c` | Fonte monoespaciada | Recurso visual do terminal/header, incluindo os simbolos LVGL de Wi-Fi, menos, carga e Bluetooth; o include LVGL permanece condicionado por `LV_LVGL_H_INCLUDE_SIMPLE` e usa `"lvgl.h"` em ambos os ramos. Os unicos codepoints FontAwesome disponiveis sao `0xF067` (mais), `0xF068` (menos), `0xF0E7` (carga), `0xF1EB` (Wi-Fi), `0xF293` (Bluetooth) e `0xF240..0xF244` (bateria), portanto nao ha glyph de tomada/USB/energia para o caso de alimentacao externa sem bateria. |
 | `components/cyberdeck/src/platform/display/cyberdeck_clock.cpp` | `cyberdeck_clock_from_utc`, `cyberdeck_format_clock` | Conversao/formato do relogio GMT-3. |
 | `components/cyberdeck/include/apps/system/cyberdeck_time_sync.h`, `components/cyberdeck/src/apps/system/cyberdeck_time_sync.cpp` + `tests/host/keymap/test_time_sync.cpp`, `test_time_sync_contract.py`, `time_sync_traceability.md`, `time_sync_shim/freertos/task.h` | `TEST-TIME-01..17`, `TEST-TIME-STACK-01`, `TEST-TIMELOG-01..08` | Harness host determinístico com seams fake de HTTP/TLS/clock/Wi‑Fi/FreeRTOS e logger/runtime: TimeAPI válida sem fallback, fallback WorldTimeAPI válido, falha dupla, rejeição de schemas/timezone/data/payload oversized sem mutação parcial, teardown entre primária/fallback com novo start e concorrência idempotente; o shim observa `vTaskDeleteWithCaps(NULL)` e os cenários 07/08/17 garantem um teardown por worker, sem vazamento lógico ou double teardown. A cobertura de logging fixa fila durable bounded, máximo de três tentativas por token, ausência de falso sucesso em write/fsync, retenção do evento quando a projection está cheia e logger runtime ausente sem impedir o adaptador aprovado. O contrato de stack exige 16384 bytes e rejeita o legado 6144. Contrato verifica wiring, ambos endpoints e orçamento de lifecycle documentado de 9000 ms. Não acessa rede pública. TEST-TIME-10 permanece manual. |
+| `tests/host/keymap/test_time_sync_stop_ack_contract.py` + `cyberdeck_time_sync_stop/start` | W-retry dependency: time_sync owner ACK com maquina de fases | Fases atomicas `stopped/starting/running/stopping` + `generation` sob mutex app-lifetime e `start_done` binario (ACK bounded do start): o start drena o token residual antes de entrar em nova fase, provisiona semaforos/task/callback FORA do mutex, faz rollback LOCAL (remove Wi-Fi bounded ANTES de mutar o contexto, wake/join bounded) quando task-create/add-callback falham e so publica `running`+`request_for_status` (ultimo uso de `ctx.wake`) e entao o ACK, tudo sob mutex curto; um start que perde a corrida para o stop nao libera nada. O stop publica `stopping` sob o mutex, reivindica o dono exclusivo de cleanup (`cleanup_owner` CAS) e remove/join bounded; falha de remocao/join libera o dono e retem callback/contexto/task/wake/`started`, e um `phase=stopping` sem dono aceita retry bounded (sem segundo stop). Contrato cobre ACK antes de mutar, deadline unico/saldo, retencao em timeout, release 1x apos join, rollback local do start, drain, ordem request->ACK e dono exclusivo. O host `test_time_sync` compila o TU real + shim: default, `--remove-timeout`, `--add-failure` e `--join-timeout` PASS (ASan/UBSan e leak detection); o coder tornou `ESP_ERR_NOT_FOUND` idempotente via `remove_acked` no rollback/stop. `--lazy` PASS com a lazy init once/CAS-bounded: 1 `ctx.mutex`, 3 binarios (1 `start_done` + 1 `wake` + 1 `quiesced`), 1 task, 1 callback, sem leak; TSan `--lazy` limpo (sem race de producao; contadores do fake atomicos e `Sem` com guarda de lifetime test-only). O gating do teste e antes do start + fake create barrier limitado a 100 ms; o mutante de double-create antigo (2 mutexes, >=4 binarios) falha sem deadlock. R1 de harness verde; W manager/R2-R4 e device continuam fora. | REQ-PORTAL-09 / AC-09 (W-retry dependency; nao e W integrado) |
+| `components/cyberdeck/include/apps/wifi/cyberdeck_wifi_stop_lifecycle.h`, `components/cyberdeck/src/apps/wifi/cyberdeck_wifi_stop_lifecycle.cpp`, `tests/host/keymap/test_wifi_stop_lifecycle.cpp` | seam puro do ciclo de vida Wi-Fi (`lifecycle`, `begin_stop`, `on_join`, `on_quiesce`, `finish_stop`, `begin_start`, `on_resume`, `on_rollback_join`, `on_scan_lock`, `remaining_ms`) | C++17 sem ESP/FreeRTOS e sem mutex proprio; o contexto do manager e o unico dono da instancia e delega as decisoes, enquanto joins/queue/radio permanecem no `wifi_mgr`. Estados `stopped/starting/running/stopping/quarantined` + pending `worker_join_pending`/`listener_quiesce_pending`; deadline unico (teto 600000 ms) que nunca renova no progresso e devolve 0 em relogio regressivo/expirado; retry so de fase provada; falha de join/quiesce publica a fase antes de quarentenar; `finish_stop` recusa `stopped` com fase/scan pendente; `on_scan_lock(false)` => `retain_scan` (impede `stopped` e novo start): antes do join mantem `worker_join_pending` (join nao provado, retry refaz o join), depois do quiesce ACK preserva `listener_quiesce_pending` (retry rechecka o scan e reexecuta o quiesce idempotente) — nunca quarentena sem fase retomavel; `begin_start` emite as obrigacoes one-shot `discard_before_resume`/`publish_after_resume`. Teste host do TU real agora tem 151 checks, 0 falhas (ASan/UBSan manual tambem): NEG-WIFI-SEAM-08 fechado — scan-retain **antes** do join preserva `worker_join_pending`; **depois** do quiesce ACK preserva `listener_quiesce_pending`; o retry recheca o scan, quiesce idempotente e so entao `finish_stop`; `scan_retain_` so e limpo por `on_scan_lock(true)`; deadline novo no retry e nenhum `stopped` falso. O caminho real do manager chama scan antes de join/quiesce e retorna em `scan_retained` antes de wipe/radio/queue (W contract verifica). Limite: prova decisao/binding/ordem; NAO execucao FreeRTOS de fila/handlers/radio nem device. | REQ-PORTAL-06/09 (seam R2/R4; W integrado segue nao) |
+| `components/cyberdeck/include/apps/runtime/cyberdeck_deinit_coordinator.h`, `components/cyberdeck/src/apps/runtime/cyberdeck_deinit_coordinator.cpp`, `tests/host/keymap/test_deinit_coordinator.cpp` | `cyberdeck_deinit::{quiesce, ports, state, result}` | D2b-2a/C: coordenador puro C++17 (sem ESP/FreeRTOS/LVGL) que o caller de UI chamara DEPOIS (ainda nao ligado). Portas injetadas: `now_us` monotonic + `quiesce_cat`/`quiesce_completion` bounded; um deadline unico cobre os dois workers (o segundo recebe o saldo recalculado) e saldo zero/relogio regressivo falha fechado sem chamar worker. `state.busy` (`std::atomic_flag`) da posse EXCLUSIVA via `test_and_set`: um concorrente (ou callback de worker que reentre) retorna `timeout` IMEDIATAMENTE, sem spin, sem relogio/deadline novo, sem ler provas e sem chamar worker; o dono mantem o flag e termina, e o caller pode retentar com budget novo. Nunca dois workers nem ACK duplicado, com clock congelado/regressivo. `ack` = ambos quiesceram (idempotente depois disso); `timeout` NAO chama teardown/free, retem filas/eventos/contexto/callbacks/LVGL alvo e marca `shutdown_sticky`; as provas `cat_quiesced`/`completion_quiesced` fazem o retry retomar do worker pendente sem repetir o que ja ACKou (sem falso reinit). `invalid` = portas ausentes e estado intocado. As assinaturas `void teardown()` dos workers NAO foram alteradas. Teste host com relogio/portas fake: **68 checks/0** cobre posse `atomic_flag` O(1) (loser `timeout` imediato, sem spin/leitura de provas), um ACK do dono + um timeout tipado, cat/completion chamados 1x, retry ACK sem workers, deadline/budget compartilhado, timeout cat/completion, zero budget/saldo, clock para tras, invalid, sticky e frozen clock (retorno imediato). Mutacao de ownership (flag removido) -> cat=2/completion=2 sem hang; mutacao do segundo budget -> completion 500 em vez de 380; ASan/UBSan e TSan 68/0. UI caller/boot/ESP/device permanecem fora. | REQ-PORTAL-06/09 (D2b-2a/C; W integrado segue nao) |
+| `components/cyberdeck/include/apps/runtime/cyberdeck_ui_failure_ack.h`, `components/cyberdeck/src/apps/runtime/cyberdeck_ui_failure_ack.cpp`, `tests/host/keymap/test_ui_failure_ack.cpp`, `tests/host/keymap/test_ui_failure_ack_click.cpp` | `cyberdeck_ui_failure::{run, ports, state, result_info, stage, step, verdict}` | A1: coordenador PURO C++17 (sem ESP/FreeRTOS/LVGL, sem deinit/free/reboot) do ACK de falha de UI na ordem W (remove bounded do listener) -> K (stop tipado do keyboard) -> C (quiesce dos workers) -> D (drain NAO destrutivo dos cliques sinteticos) sob UM deadline monotonic (saldo recalculado por estagio; zero/relogio regressivo falha fechado sem chamar porta). D (NEG-CLICK-A1): `stage::click` ANEXADO ao fim do enum (valores 0..3 preservados), prova persistida `state.click_acked` e porta obrigatoria `ports::drain_clicks(context, saldo)`; o estagio roda SEMPRE (`present=true`), sem flag de presenca que possa gerar ACK falso — sem bridge os tres contadores estao em zero e o ACK e trivial; `ack->ack`, `timeout->timeout`, `invalid->invalid` (nunca ACK) e porta ausente em `ports` devolve `invalid` com estado intocado. Timeout em D retem jobs/UI, nao repete W/K/C ackados e nao faz retry automatico. `result_info` identifica `verdict{ack,timeout,invalid}`, o `stage` onde parou e o `step` do estagio. `state.shutdown_sticky` e sticky; provas `wifi_acked`/`keyboard_acked`/`workers_acked` fazem o retry retomar do pendente sem refazer ACK; presenca por recurso (`*_present`) pula estagio inexistente sem ACK falso; falha nunca avanca o estagio seguinte; `state.busy` (`atomic_flag`) da posse exclusiva 0-wait e concorrencia devolve `timeout` sem rodar estagio. Portas injetadas casam com os adaptadores reais (W `esp_err_t` bounded, K `stop_result`, C `result`). Testes host: `test_ui_failure_ack` (84 checks, ASan/UBSan; TSan limpo) cobre ordem, budget compartilhado, timeouts por estagio com retry, invalid, zero/relogio para tras, ausencia de recursos (sem ACK falso), concorrencia e idempotencia; `test_ui_failure_ack_click` (63 checks, alvo proprio no agregado, ASan/UBSan e TSan) cobre NEG-CLICK-A1-01..14 (ordem W->K->C->D, saldo da MESMA run — 2000/1700/1500/1400 no caso base —, ceiling sub-ms e saldo 0 sem chamada, `click_acked` sticky com retry so de D, invalid nunca ACK, porta ausente, D sempre presente com recursos ausentes, concorrencia, clamp/`UINT32_MAX`/relogio saturado e os `static_assert` de esquema). Mutacoes mortas: remover D (24 falhas), D antes de C (4), budget novo em D (4), presenca inventada (5). A1-28..32 binding e device/W integrado seguem ABERTOS (A0 nao alterado). | REQ-PORTAL-06/09 (A1 pure seam; nao integrado) |
+| `components/cyberdeck/include/platform/display/cyberdeck_ui.h` (`ui_resource_presence`, `ui_resource_presence_snapshot`, `cyberdeck_ui_resource_presence`), `cyberdeck_service_ports` (`wifi_set_state_callback` tipado), `tests/host/keymap/test_ui_resource_presence_contract.py` | PRES (A1, presenca somente) | `cyberdeck_ui_init` marca `attempted` ANTES de cada start/registro e publica tri-state por recurso (W listener, K dispatcher, C cat/completion): sucesso => `present`, falha que pode ter alocado parcialmente => `unknown` (nunca `absent` por `*_ready=false`), `absent` so quando nao tentou. `ui_init_failed` congela o snapshot em `s_failure_presence`, exposto por `cyberdeck_ui_resource_presence()` (read-only, sem lock/LVGL; CONTRATO same-task/after-failure e fail-closed antes da falha — cross-task exige publicacao atomica futura). Boot preservado: o wrapper W devolve `esp_err_t` mas falha de registro NAO cria novo exit; K falso ainda falha o init; C falso mantem o comportamento. Nenhum stop/quiesce/destroy/coordinator A1 sob o display lock; binding em `app_main` ABERTO. | REQ-PORTAL-06/09 (PRES; A1 nao integrado) |
+| `main/app_main.cpp` (binding A1), `cyberdeck_ui.{h,cpp}` (`cyberdeck_ui_remove_wifi_listener`, `cyberdeck_ui_stop_keyboard_dispatcher`), `tests/host/keymap/test_ui_failure_binding_contract.py` | binding A1-28..32 | No erro de `cyberdeck_ui_init` (mesma app_main task): `imu_reader_stop_lvgl()` sob o display lock, UM `bsp_display_unlock()`, `imu_reader_stop_sensor()` fora do lock, leitura do snapshot PRES congelado e `cyberdeck_ui_failure::run` com UM budget monotonic (`k_a1_ack_budget_ms = 2000`) fora do lock, usando adapters W (`wifi_mgr_remove_state_callback_bounded`, ESP_OK inclui absent) -> K (`dispatcher.stop` TIPADO; invalid nunca vira ACK) -> C (`cyberdeck_deinit::quiesce` com `cyberdeck_cat_worker_quiesce`/`cyberdeck_completion_worker::quiesce` e estado persistente) -> D (`a1_drain_clicks` sobre `cyberdeck_display_click::drain_pending(saldo)` do injector, com o MESMO saldo e sem novo relogio; mapa explicito `ack->ack`, `timeout->timeout`, `invalid->invalid`). Presenca: `absent` so provado; `unknown`/tentado mapeia para presente fail-closed; sem snapshot confiavel (getter false) TODOS os recursos entram como presentes (A1-32b, nunca pula W/K/C). Estados `s_ui_failure_ack`/`s_deinit_state` persistem no boot falho (sem retry automatico, sem reset) e NADA e destruido (nem com ACK total — B separado): sem `destroy_ui_resource_handles`/`ui_deinit`/teardown/free; o drain de cliques e somente leitura de contadores (fence sticky 0-wait) e timeout retem jobs/alvos para retry manual. Log tipado `outcome/stage/cause`. | REQ-PORTAL-06/09 (A1 binding; B/W integrado seguem nao) |
 | `components/cyberdeck/src/platform/display/cyberdeck_wifi_indicator.cpp` | `cyberdeck_wifi_indicator_is_lit` | Regra pura: claro somente com `enabled && connected && has_ip`. |
 | `components/cyberdeck/src/platform/display/cyberdeck_wifi_icon.cpp` | layout, criacao, resize e cor do icone | Desenha tres arcos e ponto; recalcula posicao em resize. |
 | `components/cyberdeck/src/platform/display/cyberdeck_screen_protection.cpp`, `components/cyberdeck/include/platform/display/cyberdeck_screen_protection.h` | `parse_timeout_minutes`, `state`, `persisted_timeout` | Politica pura host-testavel: timeout padrao de 2 min, faixa inclusiva 0..1440, zero desabilitando sem perder o ultimo valor positivo, restauracao dos dois campos e transicao on/off no limite exato de inatividade. |
 | `components/cyberdeck/src/platform/display/cyberdeck_battery_view.cpp`, `components/cyberdeck/include/platform/display/cyberdeck_battery_view.h` | `power_glyph`, `input`, `presentation`, `clamp_percentage`, `from_snapshot`, `resolve` | View pura do indicador de energia do header, sem ESP-IDF, FreeRTOS, LVGL, I2C, NVS ou BSP. Mapeamento de estado de política + disponibilidade + corrente INA + percentual para visivel/percentual/glyph: indisponivel ou `unknown` fica oculto, `absent` fica visivel com glyph externo e sem percentual, e somente corrente INA abaixo de -`current_uncertainty_ma` autoriza glyph de carga; fora disso usa glyph de bateria. `state`/`CHG_STAT` continuam evidência da política de proteção, mas não determinam o glyph visual. Ausencia precede a apresentação e o nível nunca vem do glyph. |
 | `components/cyberdeck/src/platform/display/screen_off.cpp`, `components/cyberdeck/include/platform/display/screen_off.h` | `screen_off_init`, `screen_off_turn_on`, `screen_off_turn_off`, `screen_off_is_active`, `screen_off_set_timeout_minutes`; `cyberdeck_screen_off_detail::{active_snapshot,publish_active}` | Adaptador LVGL/BSP da protecao de tela: timer de 1 s, duplo toque para religar, consulta do estado apagado para a UI consumir a primeira tecla física como wake, comandos `screen on|off|timeout`, restauracao NVS antes do timer e persistencia enfileirada para uma task dedicada (fora da task LVGL) do timeout efetivo e do ultimo valor positivo, com zero pausando/desabilitando o timer. `s_active` e atomic e todo acesso usa o seam load-acquire/store-release; `s_state` permanece LVGL-owned. `test_screen_off_active.cpp` sincroniza o início dos acessos concorrentes ao seam e exercita-o sob TSan (`test_screen_off_active_tsan`). |
-| `tests/host/keymap/test_wake_key_contract.py` | REQ-WAKE-KEY-01/02 / AC-WAKE-KEY-01/02/03 | Contrato estrutural do guard de wake: extrai o corpo real de `on_keyboard_event` da UI de produção e fixa que `screen_off_is_active()` é a primeira ação, `screen_off_turn_on()` é chamado quando a tela está apagada, o `return` precede qualquer dispatch para `local_key`/`insert_physical_text` (tecla não executa ação normal) e o caminho normal permanece após o guard quando a tela está ativa. A UI não é linkável no host (LVGL/BSP/NVS/FreeRTOS); o contrato inspeciona a fonte de produção. Alvo `test_wake_key_contract` no agregado `make test`. |
+| `tests/host/keymap/test_wake_key_contract.py` | REQ-WAKE-KEY-01/02 / AC-WAKE-KEY-01/02/03 | Contrato estrutural do guard de wake: extrai o corpo real de `on_keyboard_event` da UI de produção e fixa que `ui_ingress_open()` é a primeira instrução acionável e retorna de imediato (UI parcialmente inicializada ou fechada falha fechada para qualquer origem, sem depender de `origin`); com a UI pronta, `screen_off_is_active()` é o primeiro comportamento acionável depois desse guard (somente comentários e `(void)origin;` podem precedê-lo), `screen_off_turn_on()` é chamado quando a tela está apagada e o `return` do wake precede `local_key`, `insert_physical_text`, `portal_input_allowed` e o modal de OTA (a tecla não executa ação normal), e o caminho normal com o fence por origem (physical/remote) permanece depois do wake. A UI não é linkável no host (LVGL/BSP/NVS/FreeRTOS); o contrato inspeciona a fonte de produção. Alvo `test_wake_key_contract` no agregado `make test`. |
 
 A UI nao possui mais o console: `s_shell_app` referencia
 `cyberdeck_shell_app::global_application()`, o `cyberdeck_ui_init` empresta o
@@ -2539,7 +3378,7 @@ focados, fora do agregado e sem artefatos de produção. A matriz fica em
 | Arquivo | Simbolos/contrato | Papel |
 | --- | --- | --- |
 | `components/cyberdeck/src/apps/shell/cyberdeck_local_shell.cpp` | classe `cyberdeck_local_shell`; `cyberdeck_local_shell_cat`; `recover_save_sidecars` | Shell confinado ao root virtual `/`; `host_root` continua sendo o ponto fisico do SD (montado em `/sdcard`), e `/sdcard` e descendentes sao rejeitados no namespace virtual. Tokenizer manual byte-a-byte bounded para espacos/tabs; implementa `pwd`, `cd`, `ls`, `cat`, `touch`, `mkdir`, `rm`, `rmdir` e ajuda. A ajuda e as opcoes `-h`/`--help` consomem o catalogo compartilhado sem listas literais locais. A API cat-specific usa as mesmas regras de cwd/caminho, strings bounded e descritores confinados, sem `fs::path`, retorna output heap-backed, limita arquivos a 12288 bytes e chunks de 1024, e e usada pelo worker sem construir o shell geral. `recover_save_sidecars` enumera somente `<root>/data`, valida destinos confinados em `/data`, restaura `.rollback` somente quando o destino esta ausente, preserva como ambiguous qualquer rollback com destino existente, nunca publica `.tmp` e mantem diagnostico/idempotencia. |
-| `components/cyberdeck/src/apps/shell/cyberdeck_cat_worker.cpp`, `components/cyberdeck/include/apps/shell/cyberdeck_cat_worker.h` + `tests/host/keymap/test_cat_worker.cpp` | `cyberdeck_cat_worker_process_request`, `cyberdeck_cat_worker_bind_sd_io`, `cyberdeck_cat_worker_start`, `cyberdeck_cat_worker_enqueue`, `cyberdeck_cat_worker_teardown`, `cyberdeck_cat_worker::with_read_lease` | Worker FreeRTOS com fila bounded para I/O de `cat`, stack explícita de 6144 bytes; `with_read_lease` é um seam host-testável tipado que adquire READ e mantém lease RAII ao executar o callable, falhando fechado sem invocá-lo quando a admissão não ocorre; worker ESP delega o `cyberdeck_local_shell_cat` real através de `cyberdeck_cat_worker_process_request`. A UI injeta o coordinator compartilhado. O worker chama uma API cat-specific heap/bounded, sem construir/usar o shell genérico, `fs::path` ou `vector` no caminho específico. O contrato estrutural permite os identificadores `cyberdeck_local_shell_*` da API dedicada e rejeita apenas a construção/uso genérico. Cada start drena a sinalização de parada e cria uma geração nova, e teardown sinaliza/aguarda o retorno do worker antes de liberar fila, root e callback, invalidando callbacks LVGL tardios; resultados aceitos acordam explicitamente a task do port após o enfileiramento. |
+| `components/cyberdeck/src/apps/shell/cyberdeck_cat_worker.cpp`, `components/cyberdeck/include/apps/shell/cyberdeck_cat_worker.h` + `tests/host/keymap/test_cat_worker.cpp`, `test_cat_start_teardown_start_contract.py` | `cyberdeck_cat_worker_process_request`, `cyberdeck_cat_worker_bind_sd_io`, `cyberdeck_cat_worker_start`, `cyberdeck_cat_worker_enqueue`, `cyberdeck_cat_worker_teardown`, `cyberdeck_cat_worker_pause_for_portal`, `cyberdeck_cat_worker_resume_after_portal`, `cyberdeck_cat_worker::with_read_lease` | Worker FreeRTOS com fila bounded e stack 6144 para o `cat` específico; `with_read_lease` mantém lease READ durante a operação real e falha fechado sem lease. `start` drena o semáforo de stop antigo, cria geração nova; `teardown` junta a task antes de liberar fila/root/callback e invalida callbacks tardios. O poweroff usa `quiesce` com `s_shutdown` permanente. Para o portal, `pause_for_portal` fecha admissão antes do join sem marcar shutdown; `start`/`enqueue` recusam enquanto pausado, inclusive na rechecagem sob mutex antes de enfileirar. `resume_after_portal` só libera a pausa com SD normal OPEN sem grant/falha, task/fila/callback ausentes e nenhum shutdown; o dono UI ainda deve chamar `start` novamente. A retomada ainda não tem binding de produção. |
 | `tests/host/keymap/cat_io_traceability.md` | TEST-FIXTURES-01..03, TEST-CAT-01..05 | Matriz TEST → AC-FIXTURES/AC-CAT para fixtures com coordinator, incluindo local shell com gate CLOSED fail-closed, lease callback/drain/gate/falha e delegação ESP → helper → cat real. Os testes do worker cobrem também cat vazio e rejeição oversized (12289 bytes), além da saída normal e confinamento. |
 | `components/cyberdeck/include/apps/shell/cyberdeck_local_shell.h` | API do shell local | Contrato usado pela UI e testes. |
 | `components/cyberdeck/include/apps/shell/cyberdeck_shell_help.h` | `cyberdeck_shell_help::kCatalog`, `cyberdeck_shell_help::text`, `cyberdeck_shell_help::command_text`, `format_app_entry` | Catalogo header-only puro e host-linkable mantém a tabela única ordenada dos 12 comandos legados `[terminal]`; o cálculo de capacidade de cada linha inclui o indent da usage e coincide com os bytes efetivamente formatados. `format_app_entry` apresenta comandos dinâmicos de manifests registrados como `[app]` em cabeçalho próprio e descrição indentada na linha seguinte, na composição da sessão. Não inclui dependência do runtime. |
@@ -2607,7 +3446,7 @@ shortcuts remain interactive documentation, not shell commands.
 | `components/cyberdeck/include/apps/runtime/cyberdeck_app_quota.h`, `components/cyberdeck/src/apps/runtime/cyberdeck_app_quota.cpp` | `quota_limits`, `quota_usage`, `quota` | Quotas explícitas e fixas para resources/grants, stack, fila, bounded read, logger, output e lifecycle. O runtime reserva resources/grants por manifesto no registro e em cada ciclo de start; `revoke()` é chamado em arrays de `k_max_applications` (20) antes e depois do teardown, incluindo falhas de init/start, com geração monotônica para invalidar ciclos anteriores. |
 | `components/cyberdeck/include/platform/display/cyberdeck_window_manager_adapter.h`, `components/cyberdeck/src/platform/display/cyberdeck_window_manager_adapter.cpp` | `cyberdeck_window_manager_adapter::adapter`, `global` | Unico adaptador dono da raiz LVGL composta pelo screen, barra de sistema persistente e area de conteudo; root e barra têm rolagem, scrollbar e chaining desligados, a barra e chrome preto sem borda/padding com 42 px fixos, enquanto a politica pura continua separada e cada app recebe somente `view_context`. A UI existente usa a area de conteudo e registra a superficie do shell, removendo-a antes do teardown para invalidar callbacks tardios. |
 | `components/cyberdeck/include/apps/demo/cyberdeck_demo_app.h`, `components/cyberdeck/src/apps/demo/cyberdeck_demo_app.cpp` | `cyberdeck_apps::demo_application` | Aplicação headless de prova, registrada junto aos system apps, com manifesto, lifecycle e comando `demo`. |
-| `components/cyberdeck/include/apps/system/cyberdeck_system_apps.h`, `components/cyberdeck/src/apps/system/cyberdeck_system_apps.cpp` | `cyberdeck_system_apps_register`, `cyberdeck_system_apps_start_logging`, `cyberdeck_system_apps_start`, `cyberdeck_system_apps_start_safe_mode`, `service_application`, `event_log_logger`, `make_manifest` | Registro fixo dos system apps do Tab5, incluindo `cyberdeck.event_log`. O adaptador `event_log_logger` implementa a porta `cyberdeck_apps::logger` e encaminha ao backend persistente; o supervisor injeta essa porta ao registrar as aplicações. `cyberdeck_system_apps_start_logging` inicia o logger antes do restante do boot, `cyberdeck_system_apps_start` delega a ordem dos demais apps ao supervisor via `start_all`, e `cyberdeck_system_apps_start_safe_mode` tenta toda a superfície permitida (event log, shell e Serial-JTAG), registra cada falha no recovery e retorna erro sem abortar nem iniciar serviços proibidos. `make_manifest` declara tipo, dependências, recursos, capacidades, stack, fila e orçamento de lifecycle por app (Wi-Fi usa 8 s, pois `wifi_mgr_start()` leva ~2,7 s para subir o radio C6 e o storage SD). SSH, BLE, Serial e Screenshot possuem stop idempotente com joins bounded; Wi-Fi expõe `wifi_mgr_stop()` com join dos dois workers, cancelamento de timers/callbacks e quarentena fail-safe. |
+| `components/cyberdeck/include/apps/system/cyberdeck_system_apps.h`, `components/cyberdeck/src/apps/system/cyberdeck_system_apps.cpp` | `cyberdeck_system_apps_register`, `cyberdeck_system_apps_start_logging`, `cyberdeck_system_apps_start`, `cyberdeck_system_apps_start_safe_mode`, `service_application`, `event_log_logger`, `make_manifest` | Registro fixo dos system apps do Tab5, incluindo `cyberdeck.event_log`. R3: `stop_screenshot` e o unico owner do slot de listener do screenshot e usa UM deadline monotonic (`esp_timer_get_time` + `remaining_ms()`, orcamento `k_screenshot_lifecycle_timeout_ms` = 1000, casado com o lifecycle do manifesto): `wifi_mgr_remove_state_callback_bounded(screenshot_server_wifi_state, nullptr, remaining_ms())` e o `screenshot_server_stop(remaining_ms)` dividem o MESMO saldo; so `ESP_OK` (inclui absent, idempotente no bounded) autoriza o server stop; timeout/reentrante/invalido/saldo zero retornam false imediatamente sem server stop, retendo task/fila/mutex/HTTP handlers/contexto e o `running_` do app (retry), sem `esp_restart`. `service_application::stop` e `runtime::stop_index` mantem o app running/quota quando o hook falha. O adaptador `event_log_logger` implementa a porta `cyberdeck_apps::logger` e encaminha ao backend persistente; o supervisor injeta essa porta ao registrar as aplicações. `cyberdeck_system_apps_start_logging` inicia o logger antes do restante do boot, `cyberdeck_system_apps_start` delega a ordem dos demais apps ao supervisor via `start_all`, e `cyberdeck_system_apps_start_safe_mode` tenta toda a superfície permitida (event log, shell e Serial-JTAG), registra cada falha no recovery e retorna erro sem abortar nem iniciar serviços proibidos. `make_manifest` declara tipo, dependências, recursos, capacidades, stack, fila e orçamento de lifecycle por app (Wi-Fi usa 8 s, pois `wifi_mgr_start()` leva ~2,7 s para subir o radio C6 e o storage SD). SSH, BLE, Serial e Screenshot possuem stop idempotente com joins bounded; Wi-Fi expõe `wifi_mgr_stop()` com join dos dois workers, cancelamento de timers/callbacks e quarentena fail-safe. |
 | `components/cyberdeck/include/apps/system/cyberdeck_time_sync.h`, `components/cyberdeck/src/apps/system/cyberdeck_time_sync.cpp` + `tests/host/keymap/time_sync_traceability.md` | `cyberdeck_time_sync_start`, `cyberdeck_time_sync_stop`, `cyberdeck_time_sync_boot_ready` | System app assíncrono `cyberdeck.time_sync`, dependente de Wi-Fi: após o checkpoint de boot e somente com conexão + IP agenda uma única tentativa por token, primeiro em `https://timeapi.io/api/time/current/zone?timeZone=UTC`, com fallback em `https://worldtimeapi.org/api/timezone/Etc/UTC` somente para falha de transporte/HTTP/corpo/parser. Ambas usam CA bundle oficial, timeout independente de 4000 ms e corpo bounded a 2048 bytes; a primeira valida JSON com `year`, `month`, `day`, `hour`, `minute`, `seconds`, `timeZone == UTC`, tipos numéricos e data válida, enquanto o fallback preserva `timezone == Etc/UTC` e `utc_datetime` com fração opcional. Nenhum caminho altera o clock antes da validação; somente `settimeofday` bem-sucedido produz o evento `time_sync`/`success` depois do `fsync` real em `events.log`, sem fallback após tentativa válida de atualização. A task assíncrona (stack de 16384 bytes), criada com `xTaskCreateWithCaps` e encerrada com `vTaskDeleteWithCaps`, callback, token por conexão e teardown são idempotentes/quiescentes; stop é observado entre as duas tentativas e o orçamento de lifecycle cobre ambas sem bloquear boot. O caminho crítico usa fila durável prioritária bounded, retry limitado e diagnóstico de backpressure; a projeção textual é best-effort. A matriz em `time_sync_traceability.md` mantém REQ/AC -> TEST, distinguindo host de TEST-TIME-10 manual. | REQ-TIMELOG-01..04, AC-TIMELOG-01..04 |
 | `components/cyberdeck/include/apps/system/cyberdeck_recovery_policy.h`, `components/cyberdeck/src/apps/system/cyberdeck_recovery_policy.cpp` | `cyberdeck_recovery::state`, `begin_boot`, `commit_ready`, `record_error` | Politica pura e bounded de recovery: blob versionado conceitualmente, tentativa pendente, tres boots interrompidos, latch de safe mode e ultimo erro por app. Nao depende de ESP-IDF/NVS. |
 | `components/cyberdeck/include/apps/system/cyberdeck_recovery.h`, `components/cyberdeck/src/apps/system/cyberdeck_recovery.cpp` | `cyberdeck_recovery::init`, `safe_mode`, `commit_ready`, `clear_safe_mode`, `record_app_error` | Adaptador NVS da politica. Usa o namespace NVS `cyberdeck_rec` (limite de 15 caracteres; distinto do namespace C++), persiste a tentativa antes do startup e o checkpoint somente no fim; falha, corrupcao ou indisponibilidade nao dispara `nvs_flash_erase`. O adapter real é ligado no host via `test_recovery_runtime.cpp` com NVS fake; é coberto e removido da allowlist de coverage. |
@@ -2647,7 +3486,7 @@ passaria num default), e wiring CMake/Makefile com os alvos phony, `BINS`,
 agregado `test` e as TUs fora da allowlist do guard de cobertura. O alvo do
 Makefile declara todos os arquivos inspecionados como pre-requisitos, incluindo
 `cyberdeck_terminal_view.cpp` e `cyberdeck_header_view.cpp`. |
-| `tests/host/keymap/test_system_apps_contract.py` + `tests/host/keymap/test_screenshot_lifecycle_contract.py` | contratos dos system apps e Screenshot | Confirma manifests, ordem de startup, uso do runtime global pela UI e ausência de inicialização direta dos serviços em `app_main`; verifica também callback Wi-Fi bounded, unregister sincronizado, task/fila, handshake, stop/join fail-safe e lifecycle idempotente do Screenshot; tambem exige a criacao da task SSH por `xTaskCreateWithCaps(ssh_client_task, "ssh_client", 24576` (regex tolerante a whitespace/quebra de linha) e ausencia de `xTaskCreate(` cru. |
+| `tests/host/keymap/test_system_apps_contract.py` + `tests/host/keymap/test_screenshot_lifecycle_contract.py` | contratos dos system apps e Screenshot | Confirma manifests, ordem de startup, uso do runtime global pela UI e ausência de inicialização direta dos serviços em `app_main`; verifica também callback Wi-Fi bounded, unregister sincronizado, task/fila, handshake, stop/join fail-safe e lifecycle idempotente do Screenshot. R3: `stop_screenshot` usa deadline monotonic de 1000 ms; remove bounded (`remove_ms` exato) e `screenshot_server_stop(server_ms)` dividem o mesmo saldo; só `ESP_OK` (absent incluído) autoriza o server stop, e timeout/reentrante/invalid/saldo zero retornam false retendo `running_`/server/HTTP/ctx sem reboot; NEG-SCREENSHOT-ACK-01..12 cobre remove_ms, fail/zero branches, start sem segundo listener e WiFi stop/start preservando o slot. Mutacao do stop antigo (remove unbounded + 1000 literal) falha 9 asserções. Estrutural para o caller/server; registry remove/WiFi quiesce têm harness host. tambem exige a criacao da task SSH por `xTaskCreateWithCaps(ssh_client_task, "ssh_client", 24576` (regex tolerante a whitespace/quebra de linha) e ausencia de `xTaskCreate(` cru. |
 | `tests/host/keymap/test_recovery_policy.cpp` + `tests/host/keymap/test_phase10_contract.py` + `tests/host/keymap/test_boot_sequence.py` + `tests/host/keymap/phase10_traceability.md` | Fase 10 (TEST-10-01..07) | Testa a política pura de tentativa/checkpoint, três interrupções, latch/reset e erros por app; os contratos estruturais verificam o namespace NVS `cyberdeck_rec` <=15, persistência/diagnóstico, fail-closed sem erase, safe mode com serviços permitidos e o gate `boot_ready` -> `commit_ready`. A matriz REQ/AC -> TEST fica no arquivo de rastreabilidade. `test_coverage_scope_guard.py` fixa a allowlist por conjunto exato (TEST-COV-001/013, sem contagem literal), incluindo os adaptadores event-log, recovery e USB Host/UAC, sem abrir mão dos TUs host-cobertos e forbidden. |
 
 O runtime inicial é deliberadamente compilado no firmware: não há loader ELF,
@@ -2705,7 +3544,7 @@ terminal/`/control/terminal`.
 | `components/cyberdeck/include/apps/image/cyberdeck_image_worker_state.h` + `src/apps/image/cyberdeck_image_worker_state.cpp` | Protocolo puro de handoff entre a task LVGL (`enqueue`) e o worker de decode (`next`/`mark_alive`), sempre chamado com o mutex da fila retido. O worker é **persistente** (criado uma vez no `start()`, sai só por cancelamento) e `next()` aposenta `alive()`/`pending()` no mesmo passo, então um pedido que chegue na transição terminal é instruído a criar task em vez de ficar órfão em `loading`. Host-testado por `test_image_worker_state.cpp`. |
 | `components/cyberdeck/include/apps/image/cyberdeck_image_navigation.h` + `src/apps/image/cyberdeck_image_navigation.cpp` | Modelo puro e compartilhado da navegação recuperável (C8/C9): `completion_disposition_for(origem, ok/failed/cancelled, current)` devolve `publish`/`recoverable_error`/`initial_error`/`discard` (cancelado ou geração superada sempre descarta); `viewer_chrome` carrega nome limitado a `k_max_name_bytes`, índice/contagem/truncado, flag de frame e mensagem; `chrome_after_publish`, `chrome_after_error` e `chrome_after_accept` aplicam cromo completo (a mensagem não tem LF; o canal de terminal acrescenta). `navigation_target` leva nome/índice/contagem/truncado do pedido aceito (D11). A produção (`application::disposition`) chama a mesma função, e o chrome é aplicado pela view/UI; `test_image_navigation` executa o modelo. |
 | `components/cyberdeck/include/apps/image/cyberdeck_image_types.h` | `viewer_state` e `published_image` (frame + índice/contagem/nome), sem FreeRTOS/LVGL, compartilhados pela aplicação e pela view. |
-| `components/cyberdeck/include/apps/image/cyberdeck_image_app.h` + `src/apps/image/cyberdeck_image_app.cpp` | Aplicação foreground multiformato: `execute()` valida o caminho com `format_from_name` (extensão reconhecida: `.bmp/.jpg/.jpeg/.png`; `invalid path` sem I/O), `run_job()` resolve o formato do nome listado, passa-o para `decode_descriptor`, compõe toda falha a partir de `result.reason` (fonte única por formato). Arquivo de 0 byte é **inelegível** (o seam de listagem e `open_readonly_stream` rejeitam `st_size <= 0`), então não há branch/mensagem dedicada: com outras imagens na pasta a abertura explícita responde `image: not found in directory` e, numa pasta só com o vazio, `image: no supported image in directory` (regressão em `test_image_list::test_empty_files_are_not_listed`); extensão e conteúdo divergentes falham fechado. Manifesto (`resources = display/input/storage`, `commands = {"image"}`, `owns_console = false`, `commands_require_active_foreground = false` porque `image <path>` carrega argumento, versão `1.0.3`, descrição/help citando os três formatos), fila de um job por vez com geração monotônica (resultado obsoleto descartado), task `image_load` de 6144 B criada uma única vez no `start()` (worker persistente acordado por semáforo), cancelamento cooperativo + join limitado a 200 ms no `stop()` (nunca libera memória enquanto o worker pode estar usando), publicação em slot único com mutex, `navigate(direction, target*)` reutilizando a listagem publicada (atualiza `current_index_` no pedido aceito, D11) e mensagens de erro tipadas. A abertura explícita passa o nome pedido como pin da listagem; a abertura real refaz `open_readonly_stream` depois do scan, então arquivo removido nesse intervalo falha fechado (`image: cannot open file`) sem publicar frame ou indicador. Toda conclusão passa por `disposition()` (C8): falha em job `by_index` vira `fail_recoverable` (libera o frame anterior, preserva `directory_`/`directory_path_`/`current_index_` e publica `viewer_chrome` em `take_recoverable_error`, sem `notice_`), enquanto falha na abertura inicial vira `fail_initial` (limpa página/frame, escreve `notice_` com LF e leva ao shell). `publish()` e um pedido **aceito pelo `worker_.enqueue()`** limpam o erro recuperável pendente (se o handoff rejeita por não haver worker vivo, erro/cromo são preservados); `stop()`/`start()` zeram o canal. Nenhuma chamada LVGL no worker e nenhum I/O no caminho da UI. |
+| `components/cyberdeck/include/apps/image/cyberdeck_image_app.h` + `src/apps/image/cyberdeck_image_app.cpp` | Aplicação foreground multiformato: `execute()` valida o caminho com `format_from_name` (extensão reconhecida: `.bmp/.jpg/.jpeg/.png`; `invalid path` sem I/O), `run_job()` resolve o formato do nome listado, passa-o para `decode_descriptor`, compõe toda falha a partir de `result.reason` (fonte única por formato). Arquivo de 0 byte é **inelegível** (o seam de listagem e `open_readonly_stream` rejeitam `st_size <= 0`), então não há branch/mensagem dedicada: com outras imagens na pasta a abertura explícita responde `image: not found in directory` e, numa pasta só com o vazio, `image: no supported image in directory` (regressão em `test_image_list::test_empty_files_are_not_listed`); extensão e conteúdo divergentes falham fechado. Manifesto (`resources = display/input/storage`, `commands = {"image"}`, `owns_console = false`, `commands_require_active_foreground = false` porque `image <path>` carrega argumento, versão `1.0.4`, descrição/help citando os três formatos), fila de um job por vez com geração monotônica (resultado obsoleto descartado), task `image_load` de 6144 B criada uma única vez no `start()` (worker persistente acordado por semáforo), cancelamento cooperativo + join limitado a 200 ms no `stop()` (nunca libera memória enquanto o worker pode estar usando), publicação em slot único com mutex, `navigate(direction, target*)` reutilizando a listagem publicada (atualiza `current_index_` no pedido aceito, D11) e mensagens de erro tipadas. Owner SD (NEG-OWNER-IMG-01/02): `run_job()` adquire `cyberdeck_sd_io::acquire_global(access::read)` **antes** de qualquer `list_images`/`open_readonly_stream`/decode e mantém a lease até o último DIR/FD ser fechado e a publicação terminar (RAII, sem release antecipado); gate fechando/CLOSED recusa sem nenhum I/O de path, marca `cancel_` e encerra o job sem `fail`/publish. Novo hook interno `application::quiesce()` (não exposto a shell/UI) delega ao `stop()` bounded de 200 ms para o handoff: em timeout retorna `false` mantendo todos os recursos e nunca faz `vTaskDelete` forçado; o orquestrador só pode conceder grant após a quiescência verificada. Fechamento incerto (close(2) do FD falhou) marca `s_image_owner_unsafe` **sticky por boot** (ninguém limpa; só reboot), libera os pixels decodificados, mantém a saída de erro normal e **não publica**; `quiesce()` retorna `false` mesmo com o worker já unido enquanto o flag estiver setado, e o close não é repetido às cegas. A listagem também tem canal explícito de incerteza: `listing_ops.probe_regular_file` devolve `-1` quando o `close()` do probe falha, `close_directory` com retorno != 0 também é incerto, e `listing_ops.uncertain_close` é invocado (produção: `shell_probe_regular_file` no default e o app mapeando para o mesmo sticky) **antes** de `list_images` limpar a página e retornar `false`; open/tipo "não é regular" continuam sendo skip normal. O app configura o canal no scan enquanto a lease READ ainda está retida, então o flag é setado antes de qualquer release. A abertura explícita passa o nome pedido como pin da listagem; a abertura real refaz `open_readonly_stream` depois do scan, então arquivo removido nesse intervalo falha fechado (`image: cannot open file`) sem publicar frame ou indicador. Toda conclusão passa por `disposition()` (C8): falha em job `by_index` vira `fail_recoverable` (libera o frame anterior, preserva `directory_`/`directory_path_`/`current_index_` e publica `viewer_chrome` em `take_recoverable_error`, sem `notice_`), enquanto falha na abertura inicial vira `fail_initial` (limpa página/frame, escreve `notice_` com LF e leva ao shell). `publish()` e um pedido **aceito pelo `worker_.enqueue()`** limpam o erro recuperável pendente (se o handoff rejeita por não haver worker vivo, erro/cromo são preservados); `stop()`/`start()` zeram o canal. Nenhuma chamada LVGL no worker e nenhum I/O no caminho da UI. |
 | `components/cyberdeck/include/platform/display/cyberdeck_image_view.h` + `src/platform/display/cyberdeck_image_view.cpp` | Superfície LVGL (título, indicador, rodapé, label de erro e `lv_image`) sobre `s_menu` (portanto abaixo do header de 42 px). É a **única dona** do frame exibido: `set_image()` move a posse, repointa o `lv_image_dsc_t` (magic, `LV_COLOR_FORMAT_RGB565`, `stride = w*2`, `data_size`), limpa o erro e libera o frame anterior; `apply_chrome(chrome)` aplica frame/erro + nome + indicador em um passo, e no erro (`frame == false`) chama `drop_frame()`, que repointa `lv_image_set_src(nullptr)` **antes** de liberar o frame (NEG-IMGF-RNAV-05), mantém a superfície (logo a posse das setas) e mostra a mensagem no label da área de conteúdo; um frame novo limpa o erro. `destroy()` repointa/libera o último frame e destrói a árvore. Cromo do tema zerado no bitmap e layout recalculado em `LV_EVENT_SIZE_CHANGED`; acessores `status()`, `position_text()`, `error_text()`, `has_error()`, `has_image()` e `exists()` expõem o estado para o teste. |
 | `components/cyberdeck/src/platform/display/cyberdeck_ui.cpp` | Integração: `s_image_view`, `s_image_chrome` (estado aplicado), `s_image_status_timer` (100 ms), `process_image_status` (instala frames; consome `take_recoverable_error` aplicando o cromo do viewer **sem** `switch_foreground`/`append_output`; consome `take_notice` do erro inicial via `abandon_image_view`, que escreve no terminal e volta ao shell), `image_navigate`/`image_local_key` (aplica `chrome_after_accept` na hora e passa `s_image_view.exists()` — não `has_image()` — para `classify_image_key`, então o erro recuperável mantém as setas), gate `image_view_active()` no teclado físico, `terminal_key` e `terminal_insert`, e destroy no teardown junto do timer. |
 | `components/cyberdeck/include/apps/runtime/cyberdeck_app_runtime.h`, `cyberdeck_app_quota.h` | Capacidade do registry elevada para 21 nos dois headers independentes, com `static_assert` de igualdade (registro excedente aborta o boot). |
@@ -2873,16 +3712,19 @@ permanece validacao de hardware pela ponte Serial-JTAG.
 | Arquivo | Simbolos/contrato | Papel |
 | --- | --- | --- |
 | `components/cyberdeck/src/apps/wifi/wifi_mgr.cpp`, `components/cyberdeck/include/apps/wifi/wifi_mgr.h` | API `wifi_mgr_*`, `wifi_mgr_scan_passive`, `wifi_event_worker`, `net_worker`; REQ-SURVEY-08 / AC-08 | Adaptador ESP-IDF para conexão, desconexão, scans e callbacks. `wifi_mgr_scan` preserva `esp_wifi_scan_start(NULL, false)`; `wifi_mgr_scan_passive` fornece configuração survey-specific com `WIFI_SCAN_TYPE_PASSIVE` e dwell explícito `WIFI_PASSIVE_SCAN_DEFAULT_TIME` (360 ms no ESP-IDF 5.5.5 local). A coleta existente limita cada chamada a `WIFI_SCAN_MAX_APS=16`; wiring coberto estruturalmente por `test_wifi_survey_integration_contract.py`, não prova rádio real. |
+| `components/cyberdeck/src/apps/wifi/wifi_mgr.cpp` (`wifi_mgr_{add,remove,set}_state_callback*`, `wifi_mgr_process_state_callbacks`), `cyberdeck_service_ports.cpp`, `cyberdeck_ui.cpp` (`on_wifi_state`, `destroy_ui_resource_handles`) | W: listener bounded remove/ACK | `wifi_mgr_remove_state_callback_bounded` exige timeout/ACK, idempotência e rejeição reentrante; o dispatch publica/limpa o marcador de task sob o listener mutex. O teste `test_wifi_state_callback_remove_contract.py` pina a remoção real, o registro/remoção de `on_wifi_state`, a preservação dos subscribers, handoff aos runners e o fail-closed da UI; `test_wifi_start_runner_contract.py` cobre o binding e a política do start. Estado atual: manager monta portas e delega a stop/start runners que compartilham um único seam; o start usa budget 10.000 ms para esperas controladas, rollback consome o saldo e erro/timeout retém recursos em quarentena, sem retry/reboot automático; reset da fila falho aborta antes de resume/notify/OK; STOP-03/R4 corrigidos: rollback join publica `worker_join_pending` ANTES de `quarantined`, o stop retry retoma o join com deadline novo, a invalidacao de tokens/timers/handlers roda tambem no retry (unregister flag-guarded, sem double-free) e o ACK do stop seta `s_started=false` antes de `stopped`; `join_worker` so zera o handle apos o ACK. O contrato endurecido passa; mutacoes M1 (invalidacao so no inicial), M2 (ACK sem `s_started`) e M3 (fase depois de quarentena) sao detectadas. Quiesce ACK, fases worker_join/listener_quiesce, retry sem repetir join, deadline global via `remaining_ms`, mutex/fila/4 slots retidos, sem `reset`, UI/time_sync/screenshot removem seus proprios slots, reentrancia, UI fail-closed, `xQueueReset` antes de resume e `notify_state` pos-resume estao estruturais verdes. Manager e estrutural (sem fake ESP/FreeRTOS TU); o harness registry real 168/0 ASan/UBSan/TSan cobre a sequencia stop/start/slots, nao a fila/fases FreeRTOS; nao prova radio/device. |
+| `components/cyberdeck/include/apps/wifi/cyberdeck_wifi_state_listener_registry.h`, `components/cyberdeck/src/apps/wifi/cyberdeck_wifi_state_listener_registry.cpp`, `tests/host/keymap/wifi_listener_registry_harness/{Makefile,test_*.cpp,shim/apps/wifi/wifi_mgr.h}` | listener registry puro + harness host | Quiesce de admissao para W-retry (registry-only): `quiesce_dispatch(timeout_ms)` fecha a admissao para a geracao de stop (atomicos seq_cst com double-check, entao um entrant que perde a corrida desiste), espera por callback em voo E por entrantes admitidos aguardando o mutex sob UM deadline de parede UNICO, medido pelo relogio monotonic injetado em `hooks::now_us` (producao: `esp_timer_get_time`; host: `std::chrono::steady_clock`): o poll de entrantes cede fatias de 1 ms no lock injetado e a aquisicao final do lock consome o SALDO do MESMO orcamento (contar fatias nao prova tempo decorrido); saldo zero nunca espera. Responde `ack`/`timeout`/`invalid_state`: `ack` = nenhum callback roda ate `resume_dispatch()` e o mutex nao fica retido; `timeout` reten ca slots/ordem (admissao segue fechada, fail-closed) para retry; `invalid_state` = sem hooks de lock, sem relogio monotonic injetado ou `UINT32_MAX` (e ai nada fecha); `timeout_ms == 0` nao tenta o lock. ACK so com entrantes zerados E lock adquirido dentro do deadline (nenhum ACK pos-deadline). `resume_dispatch()` so reabre quiesced+sem entrante (gate de start valido e do chamador); `dispatch` com admissao fechada devolve o resultado `quiesced` de dispatch (entrante admitido completa a passada inteira: sem perda de notificacao) e `add` devolve `add_result::invalid` enquanto a remocao seletiva (`remove_bounded`) continua permitida. Producao chama quiesce/resume no stop/start do wifi_mgr (wiring 14:12); harness host agora cobre busy→timeout→retry ACK, sem callback pos-ACK com 2 threads concorrentes, entrante admitido enfileirado no lock (quiesce NAO ACK; ambos terminam; retry ACK), holder nao-dispatch (add/remove/reset) que impede ACK falso no lock final, add/remove durante quiesce e 4 slots/ordem preservados com resume. Deadline unico implementado e verificado: o teste de deadline (200 ms com entrante ocupando ~48 ms) mede 200–201 ms e e assertado <=205 ms (antes ~248 ms). Ha 168 checks no harness, ASan/UBSan/TSan verdes, incluindo busy->timeout->retry ACK, nenhum callback pos-ACK, holder nao-dispatch sem ACK falso, add/remove durante quiesce, 4 slots/ordem com resume, a sequencia stop/start normal do manager (4 slots, um em voo, timeout->retry ACK, sem callback no intervalo, mesmos slots/ordem), relogio para tras/wrap sem ACK falso, timeout zero sem lock, deadline exato sem lock e aquisicao final tardia sem ACK, alem de timeout grande sem overflow de 32 bits. Limites: `wifi_mgr` stop/start/fila ainda RED (contrato W de manager) e nao prova FreeRTOS/device. |
 | `components/cyberdeck/src/apps/wifi/wifi_storage.cpp` | armazenamento de redes | Persistencia de SSID/credencial no SD; senhas nao sao exibidas nem registradas. |
 | `components/cyberdeck/src/apps/wifi/cyberdeck_wifi_menu.cpp` | `cyberdeck_wifi_search_menu` | Modelo/renderizacao pura do menu de busca e redes salvas. |
 | `components/cyberdeck/src/apps/wifi/cyberdeck_wifi_state_machine.cpp` | `state_machine` | Estados search/saved/password/connecting/forget e acoes derivadas. |
-| `components/cyberdeck/src/apps/wifi/cyberdeck_wifi_event_dispatch.cpp` | `event_dispatch` | Snapshots bounded de `GOT_IP`/`LOST_IP`, tokens, ack, retry e invalidacao. |
+| `components/cyberdeck/src/apps/wifi/cyberdeck_wifi_event_dispatch.cpp` | `event_dispatch` | Snapshots bounded de `GOT_IP`/`LOST_IP`, tokens, ack, retry e invalidacao; `admit_got_ip` distingue accepted, unavailable, stale, duplicate e full sem mudar a API booleana legada. |
 | `components/cyberdeck/src/apps/wifi/cyberdeck_wifi_persistence_queue.cpp` | `persistence_queue` | Fila bounded com ownership, retry, acknowledge, wipe e teardown. |
-| `components/cyberdeck/src/apps/wifi/cyberdeck_wifi_persistence_coordinator.cpp` | coordinator | Worker que serializa persistencia e efeitos derivados fora de `sys_evt`. |
+| `components/cyberdeck/src/apps/wifi/cyberdeck_wifi_persistence_coordinator.cpp` | `persistence_coordinator`, `portal_predrain` | Worker que serializa persistencia/ACK e núcleo compartilhado B1 de fence sticky, snapshot/decisão, freeze e deadline de ticks; o manager mantém mutex FreeRTOS e efeitos de rádio. |
 | `components/cyberdeck/include/apps/wifi/cyberdeck_wifi_survey.h`, `components/cyberdeck/src/apps/wifi/cyberdeck_wifi_survey.cpp` | `cyberdeck_wifi_survey::session`, `observation`, `network`; REQ-SURVEY-01..07 / AC-01..07 | Modelo bounded em RAM: duração 10–120 s (default 30), até 6 scans sequenciais, até 32 redes únicas acumuladas e tendências count/min/avg/max efêmeras; consolida por BSSID, ordena RSSI e desempata deterministicamente. Cada lote de entrada suporta até 16 resultados do manager; 32 é limite acumulado, não garantia de descobrir todos os APs em ambiente denso nem >16 em um único scan. Export versionado até 8192 bytes com identificadores mascarados por padrão. TU real exercitado por `test_wifi_survey.cpp`; cenários e limitações em `wifi_survey_traceability.md`. |
 | `components/cyberdeck/src/platform/display/cyberdeck_ui.cpp` | `process_wifi_survey`, `on_wifi_survey_scan_done`, `cancel_wifi_survey_scan`, `wait_wifi_survey_callback`, `drain_wifi_survey_scan_results`; REQ-SURVEY-02,05..07 / AC-02,05..07 | Teardown limpa/invalida a sessão, cancela scan e espera até 1 s por callback com sequência correspondente; após quiescência drena resultados e elimina queue/mutex/semaphore. Timeout preserva handles em quarentena. Export mantém confirmação explícita (masked por padrão e unmasked separado), registra motivos síncronos de rejeição sanitizados e marcos accepted/started/completed do worker, sem SSID/BSSID/payload/path; falha do persist_document registra stage genérico e errno capturado. ACK terminal de sucesso só é publicado após persist_document retornar sucesso da transação publicada. |
 | `components/cyberdeck/src/apps/wifi/cyberdeck_wifi_audit.cpp`, `components/cyberdeck/include/apps/wifi/cyberdeck_wifi_audit.h` | `cyberdeck_wifi_audit::audit_controller`, `persist_document` | Worker FreeRTOS da auditoria da associação local e backend compartilhado de exportação. O audit mantém snapshot/render/formato key=value atual; `persist_document` aceita somente política enumerada audit/survey, valida path e encaminha I/O por task backend bounded. O adapter retém ownership do request até liberação; `export_backend_busy` serializa audit e survey/quarentena após timeout. A transação adquire lease WRITE global e só retorna sucesso após publicação/persistência concluída. |
 | `components/cyberdeck/src/apps/wifi/cyberdeck_wifi_audit_persistence.cpp`, `components/cyberdeck/include/apps/wifi/cyberdeck_wifi_audit_persistence.h` | `destination_policy::{audit,survey}`, `audit_persistence`; REQ-SURVEY-06..07 / AC-06..07 | Núcleo transacional único com allowlist fechada de `/sdcard/wifi-audit/` ou `/sdcard/wifi-survey/`; payload audit até 2048 e survey até 8192 bytes. Policy inválida, path cross-policy e destino não autorizado falham fechado. Compartilha lease/fence WRITE, sidecars `.tmp`/`.bak`, recovery fail-closed e rollback FatFS, sem paths livres nem promessa de replace atômico POSIX. `test_wifi_audit_persistence.cpp` preserva regressões audit e cobre survey; `wifi_survey_traceability.md` mapeia TEST-PERSISTENCE-POLICY e limites da fixture host. |
+| `components/cyberdeck/include/apps/wifi/cyberdeck_wifi_survey_export_lifecycle.h`, `components/cyberdeck/src/apps/wifi/cyberdeck_wifi_survey_export_lifecycle.cpp` | `cyberdeck_wifi_survey_export::lifecycle`, `lifecycle_ops`, `admission`, `token_terminal`, `quiesce_result`; NEG-SURVEY-QUIESCE-01..11 | Domínio único de lifecycle/admissão do owner `wifi_survey_io`: um mutex cobre fence + `admit`+`enqueue` + `commit`+`start_gate`; admissão pós-fence é `denied` sem enqueue/busy; commit pós-fence nunca dá a gate (token `cancelled`, job gated acordado com cancel marker) e devolve `false`, então `controller::confirm` resolve `admission_result::cancelled` e limpa `active_` (nunca fica preso, sem sucesso falso nem persist); `take_cancelled` impede persist/lease do job não confirmado; `persisted(token, ok)` é o ACK de I/O independente do pump (sucesso durável `published`, nunca rebaixado; cancelado nunca sobrescrito); `quiesce(timeout_ms)` fecha o fence, resolve o gated sem persistir, chama `cancel_gate`+`wake_worker`, espera a saída do worker num único deadline absoluto (clock regressivo nega), `0` nega sem tocar recursos, timeout sticky sem liberar/deletar task, 2ª chamada concorrente `busy`, pós-sucesso idempotente e fence sticky por boot. Sem LVGL/rádio/SD/grant/listener/ACTIVE. TU real exercitado por `test_wifi_survey_export_lifecycle.cpp`; wiring real validado por `test_wifi_survey_quiesce_contract.py`. |
 | `tests/host/keymap/test_wifi_survey.cpp`, `test_wifi_survey_integration_contract.py`, `wifi_survey_traceability.md` | TEST-SURVEY-SESSION/TIMING/RESULTS/BOUNDS/TREND/CANCEL/EXPORT/PERSISTENCE/SAFETY/LIFECYCLE, TEST-AUDIT-HOST-COMPILE, TEST-PERSISTENCE-POLICY, TEST-SURVEY-DWELL, TEST-HELP-GOLDEN; REQ-SURVEY-01..08 / AC-01..08 | A matriz registra cenários, evidência focada e limites. `test_wifi_survey` exercita o TU real do modelo; `test_wifi_audit_persistence` exercita a transação real com fixture host. `test_wifi_survey_integration_contract.py` cobre wiring estrutural, inclusive ciclo de vida sem runtime FreeRTOS. Última execução focada registrada na matriz: survey 178 checks e persistence 507 checks; gcovr focado 228/296 branches (77%) e 280/436 (64%), total 508/732 (69%). Isto não é cobertura global nem comprova o gate global. Rádio real, FatFS e execução FreeRTOS permanecem sem validação física. Manager limita a 16 resultados por scan e survey acumula até 32, sem garantia de inventário completo em ambiente denso. Os alvos focados e seu detalhamento ficam em `tests/host/keymap/wifi_survey_traceability.md`. |
 | `components/cyberdeck/src/platform/networking/cyberdeck_net_coordinator.cpp` | `cyberdeck_net_coordinator` | Gating de timers e teardown idempotente de Wi-Fi/SSH. |
 | `tests/host/keymap/test_net_session_ipc_contract.py` | contrato estrutural IPC SSH/Wi-Fi | Verifica eventos tipados bounded, fila de quatro itens, descarte nao bloqueante, consumo no `net_worker` e ausencia de chamadas/includes diretos ou montagem de storage no cliente SSH; incluido no agregado host. |
@@ -3187,7 +4029,7 @@ de report map, notificações ou injeção de teclas.
 
 | Arquivo | Simbolos/contrato | Papel |
 | --- | --- | --- |
-| `components/cyberdeck/src/apps/screenshot/screenshot_server.cpp` | `screenshot_server_init`, `screenshot_server_set_display_port`, `screenshot_server_wifi_state`, `screenshot_frame_t`, `battery_handler`, `usb_audio_handler` | Servidor na porta 80, iniciado/parado por estado Wi-Fi. Serializa BMP de frame RGB565 bounded pela porta de display; também registra `/events.txt`, `/battery` e `/usb/audio` via tabela com rollback (`httpd_stop` se um registro falhar), com `max_uri_handlers = 4`. `usb_audio_handler` atende apenas peers locais e serializa o snapshot cacheado sem consultar USB. |
+| `components/cyberdeck/src/apps/screenshot/screenshot_server.cpp` | `screenshot_server_init`, `screenshot_server_start`, `screenshot_server_stop`, `screenshot_server_set_display_port`, `screenshot_server_wifi_state`, `screenshot_server_close_normal_admission`, `screenshot_server_reopen_normal_admission`, `screenshot_server_normal_admission_closed`, `screenshot_frame_t`, `battery_handler`, `usb_audio_handler` | Servidor normal na porta 80, iniciado/parado por estado Wi-Fi. Serializa BMP RGB565; registra oito rotas (`/screenshot`, `/events.txt`, `/battery`, `/usb/audio`, `/control/challenge`, `/control/type`, `/control/terminal`, `/control/upload`) com rollback e `max_uri_handlers = 8`. A fase 1 do handoff publica o fence atômico, invalida o ACK anterior e para o listener; a fase 2 chama `screenshot_server_stop` e só publica o ACK após stop completo do canal de controle e ausência do worker e listener. `s_stop_failed` e `s_quarantined` bloqueiam reinício após falha. A restauração interna só levanta o fence sob o mutex do HTTP com ACK da fase 2, gate normal OPEN, sem grant/falha de persistência e com worker/listener ausentes; não inicia o servidor: o lifecycle deve iniciar o serviço e reenviar o estado Wi-Fi após retomar os owners. Rotas/serial/UI não podem chamar as APIs de fence. Teste estrutural `test_screenshot_lifecycle_contract.py`; não há teste host de socket/`httpd_stop` real nem ligação da restauração ao portal neste estágio. |
 | `components/cyberdeck/include/platform/display/cyberdeck_display_port.h`, `components/cyberdeck/src/platform/display/cyberdeck_display_port.cpp` | `cyberdeck_display_capture`, `cyberdeck_display_release` | Adapter exclusivo de LVGL/BSP da porta de display do Screenshot; delega o snapshot a `cyberdeck_lvgl_dispatch::run` (lock/despacho pertencem ao dispatcher), copia o frame bounded e libera recursos. Nao adquire display lock proprio. |
 | `components/cyberdeck/src/apps/screenshot/screenshot_bmp.cpp` | geracao de BMP | Converte framebuffer RGB565 em BMP 24-bit bottom-up com stride/padding. |
 | `components/cyberdeck/include/platform/usb/cyberdeck_usb_audio_host.h`, `components/cyberdeck/src/platform/usb/cyberdeck_usb_audio_host.cpp` | `start`, `stop`, `get_snapshot`, `snapshot`, `audio_format`, `probe_descriptors`, `address_present`, `forget_device`, `playback_start`, `playback_write`, `playback_stop` | Serviço opcional `cyberdeck.usb_audio`: inicializa o BSP USB Host da USB-A e o `usb_host_uac` (cópia local) ; cliente USB passivo observa presença de dispositivo e lê descritores (bcdUSB, VID/PID, bcdADC, direção dos endpoints isócronos), enquanto o driver de classe fornece strings e formatos. Snapshot composto bounded (8 formatos, strings de 48 bytes). O worker consulta `usb_host_device_addr_list_fill` a cada ciclo porque a remoção não é anunciada a cliente sem handle aberto; ao perder o endereço ele fecha o stream e publica `waiting`. A reprodução abre stream PCM 16-bit e escreve com backpressure limitado (o decoder roda mais rápido que o relógio isócrono); escrita, abertura e fechamento são serializados por mutex. O TU depende de BSP ESP32-P4/USB Host/UAC/FreeRTOS e não linka no host, por isso é a **única** exceção allowlisted em `tools/coverage_scope_guard.py`, com autorização estreita do usuário em 07/11/2026 (TEST-COV-013/014). |
@@ -3240,6 +4082,8 @@ it is directed by `test_display_lock_contract` in the host Makefile.
 | Arquivo | Simbolos/contrato | Papel |
 | --- | --- | --- |
   | `components/cyberdeck/include/apps/serial/cyberdeck_serial_bridge.h` | `cyberdeck_serial::k_max_ndjson_line=4096`, `k_max_rid_len=64`, `k_screen_chunk_bytes=1024`, `k_fs_write_max_bytes=2048`, `dispatch_error` (inclui `screen_off`, aditivo no fim), `k_screen_off_detail`, `ui_command_needs_screen_on`, `screen_status_result`, `screen_wake_should_turn_on`, `screen_wake_result`, `request/response/dispatch_result`, `SysInfo/WifiNet`, `LineAssembler`, `crc32/screen_bmp_size/screen_chunk_bounds/screen_dump_init[_strided]/screen_dump_*`, `sys_info_* / wifi_scan_* / handle_* / dispatch_one / build_envelope`, `bridge_start`/`bridge_stop` (`#ifdef ESP_PLATFORM`) | Contrato NDJSON bounded e lifecycle da task `serial_brg`: start aguarda prontidão, stop solicita saída e faz join bounded sem desmontar driver, hook global ou sincronização compartilhada. `screen_dump_init_strided` aceita stride e tamanho do frame-fonte, eliminando a necessidade de compactar a cópia RGB565. `sys.info` acrescenta heap interno/DMA/PSRAM, inclusive maior bloco interno e DMA; campos são opcionais ao decodificar respostas para compatibilidade. `fs.write` seguro com path confinado, 2048 decoded, Base64 canonico, commit por temp unico no mesmo diretorio, criado com O_CREAT|O_EXCL e removido apenas apos create bem-sucedido, +rename (replace atomico no host; no-clobber no ESP/FATFS) e NDJSON errors. Header puro (sem `esp_err.h`). |
+| `components/cyberdeck/include/apps/serial/cyberdeck_serial_keyboard.h`, `components/cyberdeck/src/apps/serial/cyberdeck_serial_keyboard.cpp`, `components/cyberdeck/include/platform/display/cyberdeck_keyboard_token.h` | | `components/cyberdeck/include/apps/control/cyberdeck_control_input.h`, `components/cyberdeck/src/apps/control/cyberdeck_control_input.cpp` | `cyberdeck_control_input::inject` | Injeção do worker HTTP (`ctl_input`) com token/resultado por evento: sessão `cyberdeck_serial_keyboard::session` **própria** do control server (nunca o singleton serial), `delivered` libera, `cancelled`/`denied_fenced`/`invalid` viram falha tipada sem reenvio, `timeout` retém o token no backlog bounded (8) e falha o segmento (worker para preservando o prefixo), backlog cheio nega antes de injetar; 202 continua apenas enfileirado, 409/429 e limites intactos. |
+`cyberdeck_serial_keyboard::session`, `gateway`, `status`; D1-08 | Ingest serial com token/resultado por evento: cada segmento submete via token, espera com deadline e libera em TODO terminal (delivered/cancelled/denied_fenced); rejected_fenced/invalid/unavailable falham antes do enqueue; timeout NUNCA libera o token pendente e é retido num backlog bounded (8) cujo reaper só libera resultado final sem bloquear, falhando fechado (`unavailable`) quando cheio. Segmentação para no primeiro erro preservando o prefixo já entregue, sem reenvio. O bridge serial usa uma sessão app-lifetime (`static session` devolvida por referência, backlog/reaper persistentes) e mapeia rejected_fenced/cancelado para `dispatch_error::fenced`, `unavailable`/`invalid`/timeout para `internal`, nunca `ok:true` — inclusive em `ui.escape`; o gateway devolve `submit_result` tipado (fenced só para rejected_fenced) e `type_text` não adiciona Enter extra para `\n` final; a API C `cyberdeck_keyboard_submit_token`/`wait_token`/`release_token` (header C++ privado) liga ao dispatcher D1. HTTP/control permanecem no caminho legado e `k_arm_allowed=false`. |
 | `components/cyberdeck/src/apps/serial/cyberdeck_serial_bridge.cpp` | parser JSON proprio (`parse_value` classifica e decodifica cada valor numa unica passada: string vira `kind::string` com `s` decodificado e `raw` literal com aspas), dispatch, sessao BMP/CRC, LineAssembler; `ui.dump` emite `text_truncated:true` por nó somente quando texto label/textarea supera 120 bytes, preserva UTF-8 e mantém o `truncated` top-level e limites de 64 nós/3500 bytes; `term.dump` reutiliza a API textual bounded da UI, com JSON escaping e envelope <=3500; guarda de protecao de tela (TEST-SCREEN-GUARD-001..013): no inicio de `device_exec` `ui_command_needs_screen_on(req.type) && screen_off_is_active()` recusa com `dispatch_error::screen_off`/`k_screen_off_detail` antes de qualquer hit-test, injecao de teclado ou captura (ui.click, ui.tap, ui.type, ui.clear, ui.dump, term.dump, screen.shot, screen.dump); `screen.status` responde `screen_status_result(screen_off_is_active())` e `screen.wake` chama `screen_off_turn_on()` somente sob `screen_wake_should_turn_on()`, retornando `screen_wake_result()`; ambos tomam `bsp_display_lock` (`cyberdeck_lvgl_dispatch::k_display_lock_timeout_ms`) em volta da leitura e da acao — `s_active`/troca de tela ativa pertencem a task do LVGL (timer de inatividade) — compoem a resposta apos o unlock e respondem `dispatch_error::internal` "display busy" se o lock expirar; comandos que mudam a protecao (`screen on|off|timeout`) seguem exclusivos do shell via `ui.type`; `fs.write` (campos `path/data_b64/size` no `k_request_fields`, tipo conhecido `fs.write`, validacao rid/type/path/data_b64/size, path safety traversal/symlink/directory/parent, 2048, Base64 strict canonico `b64_decode_canonical`, temp unico `.fswrite.<sequencia>.tmp` no mesmo diretorio, criado com O_CREAT|O_EXCL e removido apenas apos create bem-sucedido, +rename sem unlink do destino, CRC; no ESP exige `O_NOFOLLOW` e limita `/sdcard` ao VFS FATFS sem symlink/openat, valida parents e o descriptor temporario, rejeita overwrite existente porque nao ha garantia de replace atomico, e preserva o destino em falha de rename; no host a raiz logica `/sdcard` e reancorada em sandbox `/tmp/cyberdeck5_sd` via `CYBERDECK_SD_ROOT`); `sys.info` reporta heap total, interno, DMA e PSRAM, incluindo maior bloco livre interno/DMA; device: task `serial_brg` com handle real, handshake de prontidao, stop cooperativo/join bounded e estado fail-safe, driver USB Serial-JTAG, `esp_log_set_vprintf` com mutex, hooks UI/wifi/screen/fs | Dispatch NDJSON sem alocacao >4096, validacao UTF-8/rid/type, `screen.dump` byte-identical em chunks 1024 com CRC IEEE e flag `end`, feeder tolerante a logs/fragmentacao, `sys.info`/`wifi` e `term.dump`; `fs.write` com validacao completa, commit seguro e erros tipados `invalid_path`/`invalid_payload`/`io_error`. `screen.dump` captura com scratch reutilizável (`capture_screen` zera os metadados e entrega `capture_screen_on_lvgl` a `cyberdeck_lvgl_dispatch::run`); a serialização direta por stride ocorre depois do unlock, sem cópia packed. Autocontido em relacao a `screenshot_bmp_*` fora de `ESP_PLATFORM`: os tres testes que nao linkam `screenshot_bmp.cpp` nao veem undefined de funcoes externas (stride/size/header/conv sao espelhados localmente com formulas identicas). |
 | `tools/cyberdeck_cli.py` | `CyberdeckSession`, `open_session/connect`, `exchange`, comandos `ping/sys.info/wifi.status/wifi.scan/ui.click/ui.tap/ui.type/ui.dump/term.dump/ui.clear/screen.shot/screen.dump/screen.status/screen.wake/fs.write`, `build_request` com `--data/--data-b64/--input/--stdin/--size/stdin`, `validate_fs_write_path`, `decode_b64_canonical`, `read_fs_write_input`, `FS_WRITE_MAX_BYTES=2048`, encoding Base64 canonico | Cliente NDJSON host: correlacao por `rid` (sem campo `action`), descarte de logs/frames nao-JSON, `term.dump` como resposta unica com snapshot textual bounded, validacao de dump (contiguidade, Base64 canonico, `size`/`chunks`/`crc32` do `start`); `fs.write` com CLI seguro (build_request, input/stdin, 2048, strict canonical, recusa eager de path invalido); pyserial opcional com mensagem clara. |
 | `components/cyberdeck/src/apps/serial/cyberdeck_serial_bridge.cpp` | O helper de truncamento UTF-8 de `term.dump` pertence ao bloco `ESP_PLATFORM`, pois somente o caminho do dispositivo o utiliza. |
@@ -3291,7 +4135,7 @@ e coberta pelos testes host: validar com `idf.py build` e o roteiro
 | `components/cyberdeck/src/platform/input/tab5_keyboard.cpp` | `tab5_keyboard_init`, `emit_event`, callback e task | Driver I2C Character do Tab5; entrega eventos fora da stack da task. Alias restrito: apenas o token exato `"tab"` e convertido no byte Tab antes do callback; `"space"` e demais tokens `TAB5_KEY_CHAR` continuam entregues crus como antes. |
 | `components/cyberdeck/src/platform/input/tab5_keyboard_event.cpp` | `tab5_char_event_parse` | Parser puro; `REG_CHAR_EVENT_LEN` inclui modificador. |
 | `components/cyberdeck/src/platform/input/tab5_keyboard_keys.cpp` | `tab5_keymap_lookup`, `s_keymap` | Conversao dos codigos LVGL/Tab5 para eventos da UI; inclui bytes de controle e variantes nomeadas do firmware (entre elas `"tab"` -> `'\t'`). |
-| `components/cyberdeck/Kconfig`, `components/cyberdeck/src/platform/logging/event_log.cpp`, `components/cyberdeck/include/platform/logging/event_log_recent.h` | `CYBERDECK_LOG_LINES`, `event_log_init`, `event_log_write`, `event_log_latest`, `rebuild_state`, `insert_recent`, `write_record` | Configura em build-time 1..64 linhas do comando `log` (default 20); o override da sessão pode solicitar até 64. O anel recente mantém capacidade máxima fixa de 64, sem copiar registros para a stack, e a saída seleciona somente a janela solicitada em ordem cronológica. A reconstrução preserva sequência, próximo slot e janela persistida a partir dos registros válidos; cada slot é persistido com `fflush` + `fsync` antes de avançar o estado. A saída converte o epoch UTC para o GMT-3 fixo do header sem depender de `TZ` e usa uptime quando o relógio é inválido; I/O permanece na task do log. |
+| `components/cyberdeck/Kconfig`, `components/cyberdeck/src/platform/logging/event_log.cpp`, `components/cyberdeck/include/platform/logging/event_log_recent.h` | `CYBERDECK_LOG_LINES`, `event_log_init`, `event_log_write`, `event_log_latest`, `rebuild_state`, `insert_recent`, `write_record` | Configura em build-time 1..64 linhas do comando `log` (default 20); o override da sessão pode solicitar até 64. O anel recente mantém capacidade máxima fixa de 64, sem copiar registros para a stack, e a saída seleciona somente a janela solicitada em ordem cronológica. A reconstrução preserva sequência, próximo slot e janela persistida a partir dos registros válidos; cada slot é persistido com `fflush` + `fsync` antes de avançar o estado. A saída converte o epoch UTC para o GMT-3 fixo do header sem depender de `TZ` e usa uptime quando o relógio é inválido; I/O permanece na task do log. Fence de SD (NEG-OWNER-02/GRANT-06): `ensure_sd_mounted` recusa montar e `text_sd_access_fenced()` (mesma consulta a `cyberdeck_sd_io::global_fenced()`, com recheck após a admissão) faz `event_log_text_size` devolver 0 e `event_log_text_read` devolver `ESP_ERR_INVALID_STATE` antes de `stat`/`fopen`; em OPEN sem fence a projeção continua servindo tamanho e bytes. `event_log_quiesce` (NEG-STATE-04, base do ACTIVATING) marca CLOSING, pede stop aos workers, espera `s_active_ops==0` e a conclusão de `event_log`/`event_text` (que fazem flush+fsync+fclose antes de sinalizar) e só então publica CLOSED; timeout devolve `ESP_ERR_TIMEOUT` sem publicar CLOSED. A ativação do portal ainda precisa chamar `quiesce` antes de `issue_portal_grant` — wiring fora deste módulo. |
 | `tests/host/keymap/test_event_log_contract.py`, `tests/host/keymap/test_event_log_config_contract.py` | contratos estruturais do event log | Testes host focados (sem link ESP-IDF) para layout/checksum de 256 B, recuperação bounded de slots válidos, janela recente de 20 registros com sequência/slot wrap, capacidade máxima estrutural de 64, ordem `fflush`/`fsync` antes do avanço, formatação UTC em GMT-3, Kconfig default 20/faixa 1..64 e solicitação configurável pelo comando `log`. Executados isoladamente pelos alvos `test_event_log_contract` e `test_event_log_config_contract`, e também pelo agregado `make -C tests/host/keymap test`. |
 | `components/cyberdeck/src/platform/logging/event_log_recent.cpp` | `event_log_recent_indices` | Selecao pura dos indices recentes sem copiar todos os registros na stack. |
 | `components/cyberdeck/src/platform/sensors/imu_reader.cpp` | `imu_reader_start`, `imu_reader_stop`, `sensor_handle_t`, `bsp_sensor_init` | Inicializacao do BMI270 via Sensor Hub; `sensor_handle_t` e o handle obrigatorio usado por `bsp_sensor_init`; amostra inicial limitada por timeout, aplicacao da orientacao antes da UI e leitura posterior para rotacao. O semaforo da primeira amostra e estatico para que callback tardio nao use memoria liberada; handler, sensor e timer possuem teardown explicito para init parcial. As chamadas LVGL de startup exigem o lock adquirido pelo compositor (`app_main` usa espera bounded e falha fechado), enquanto o callback do sensor publica somente estado atomico/semaforo; o timer aplica a rotacao no contexto LVGL. O contrato proibe somente a leitura direta `imu_acquire_acce(`, preservando o fluxo do Sensor Hub. |
@@ -3477,7 +4321,7 @@ próprio de 2 s para chamadas SD/VFS.
 | `tab5_keyboard.cpp` (`emit_event`) | `test_keyboard_input_contract.py` (alias restrito ao token exato `"tab"` -> 1 byte Tab; `"space"`/demais tokens crus preservados) |
 | `tab5_keyboard_event.cpp` | `test_keyboard_event.cpp` |
 | `components/cyberdeck/include/apps/shell/cyberdeck_shell_help.h` + `cyberdeck_shell_utils.cpp` | `test_shell_utils.cpp` (inclui parsers audit/survey, duração, export/confirm masked e unmasked, `screen on|off|timeout <0-1440>`; catálogo legado mantém 12 blocos (38 linhas = 12 tags + 26 indentadas) com header de tag, usage-indentado e linhas de parâmetros, igualdade com fixture tagged e determinismo) |
-| `tests/host/keymap/test_{wifi,ssh,bluetooth,battery,screen,event_log}_console.cpp` + `test_console_dispatch.cpp` + `tests/host/keymap/Makefile` | `test_console_apps`, `test_console_dispatch` (`test_event_log_console`, `test_screen_console`, `test_battery_console`, `test_bluetooth_console`, `test_ssh_console`, `test_wifi_console`) | `test_console_dispatch.cpp` cobre o seam completo: runtime real + manifestos reais + `execute_line` + porta, inclusive com o app parado (comando continua respondendo). Oráculos comportamentais das seis aplicações de comando: cada alvo liga a camada pura real contra uma porta falsa e fixa as mensagens exatas herdadas do switch (status, erros, `usage:`, blocos de `battery protection status`), o efeito na porta (uma chamada por verbo, nunca em forma desconhecida), o reset de estado por sessão (`log lines`, `wifi survey duration`) e a forma do manifesto (id, comando, `owns_console`, dependências, usage de help). `test_ble_command_parse.cpp` passou a exercitar o console Bluetooth em vez do parser antigo. |
+| `tests/host/keymap/test_{wifi,ssh,bluetooth,battery,screen,event_log}_console.cpp` + `test_console_dispatch.cpp` + `tests/host/keymap/Makefile` | `test_console_apps`, `test_console_dispatch` (`test_event_log_console`, `test_screen_console`, `test_battery_console`, `test_bluetooth_console`, `test_ssh_console`, `test_wifi_console`) | `test_console_dispatch.cpp` cobre o seam completo: runtime real + manifestos reais + `execute_line` + porta, inclusive com o app parado (comando continua respondendo). Oráculos comportamentais das seis aplicações de comando: cada alvo liga a camada pura real contra uma porta falsa e fixa as mensagens exatas herdadas do switch (status, erros, `usage:`, blocos de `battery protection status`), o efeito na porta (uma chamada por verbo, nunca em forma desconhecida), o reset de estado por sessão (`log lines`, `wifi survey duration`) e a forma do manifesto (id, comando, `owns_console`, dependências, usage de help). `test_ble_command_parse.cpp` passou a exercitar o console Bluetooth em vez do parser antigo. Cobertura do gate: as seis TUs de console são ligadas de verdade (monolítico por app + objetos por TU em `test_console_dispatch`), então são elegíveis ao gcovr e não podem entrar na allowlist; as cinco de `battery/event_log/screen/ssh/wifi` só são ligadas por esse bloco, por isso o agregado `test` o executa ANTES de image/music/contratos — um alvo posterior que falhe não remove mais a cobertura delas do JSON (o `bluetooth` também aparece via `test_ble_command_parse`). |
 | `components/cyberdeck/include/apps/shell/cyberdeck_shell_help.h` + `cyberdeck_shell_utils.cpp` + `cyberdeck_local_shell.cpp` + `cyberdeck_shell_session.cpp` | `test_help_unification.cpp` (paridade do catálogo compartilhado, texto exato `[terminal]`/`[app]`, estimativa de tamanho renderizado e verificação estrutural independente de hierarquia header/usage/parâmetro sob `TEST-HELP-HIERARCHY-02`) e `test_shell_session.cpp` (help dinâmico, manifests registrados, precedência/collision, sem lifecycle start, tags e determinismo); `help_unification_contract.py` verifica fonte canônica, fórmula/reserve de tamanho e ausência de listas literais independentes nas rotas de shell/UI |
 | `cyberdeck_screen_protection.cpp` + contrato puro `contracts/cyberdeck_screen_protection.h` | `test_screen_protection.cpp` (default 2 min, limites 0/1/2/120/1440, parsing decimal estrito, zero desabilitando com preservacao do ultimo positivo, reject 1441 sem mutacao, restore/snapshot NVS, transicoes exatas do timer e independencia de power on/off) |
 | `screen_off.cpp` + `cyberdeck_ui.cpp` + `cyberdeck_shell_utils.cpp` + `cyberdeck_serial_bridge.cpp` + `app_main.cpp` + `cyberdeck_shell_help.h` | `test_screen_protection_contract.py` (rotas de comando, literal `screen [on|off|timeout <0-1440>]` na linha do bloco screen do catalogo compartilhado (4 campos, incluindo parametros) com delegacao `cyberdeck_help_text()` -> `cyberdeck_shell_help::text()`, fixture `contracts/cyberdeck_help.h` e os dois testes comportamentais que a comparam, timer LVGL, persistencia/restauracao NVS, default seguro, init NVS antes do adapter, duplo toque e caminho transitivo `ui.type` -> `inject_text_segmented`/`inject_enter` -> `cyberdeck_keyboard_input`; o alvo do Makefile declara todos esses arquivos como pre-requisitos) |
@@ -3485,7 +4329,7 @@ próprio de 2 s para chamadas SD/VFS.
 | `cyberdeck_edit_line.cpp` | `test_edit_line.cpp`, `test_prompt_behavior.py` |
 | `cyberdeck_local_shell.cpp`, `cyberdeck_cat_worker.cpp` | `test_local_shell.cpp` (raiz virtual `/`, caminhos relativos/absolutos, rejeição do alias `/sdcard`, confinamento, operações e regressões de segurança; inclui secure-open/opendir para arquivo, diretório, symlink, traversal e tamanho; inclui `test_top_level_image_targets` para `/imagens` (POS-REL2-22/23, NEG-REL2-34/48..51); focado atual: 1138 checks), `test_cat_multiline.cpp` (API dedicada com cwd `/` e alias físico rejeitado, LF/CRLF/tabs/UTF-8, marcador final, bytes inválidos, limite exato de 12288, NUL embutido e sufixo após newline preservados para sanitização), `cat_contract.py`, `test_cat_multiline_contract.py` (contrato estrutural de ponteiro+tamanho explícito, textarea multiline/max-length, limite UTF-8 e payload completo até append), `test_cat_lifecycle_sanitization_contract.py` (ramos sem task vs. com task, drain/join/ack, reset sincronizado, callback/generation e sanitizacao), `test_cat_start_teardown_start_contract.py` (restart e invalidacao stale), `test_cat_stack_footprint_contract.py` (regressao do stack minimo do worker), `test_cat_worker_path_safety_contract.py` (proibe o caminho worker->shell/resolve/path/vector e exige API cat-specific heap/bounded), `local_shell_security_contract.py`, `local_shell_tokenizer_contract.py` (tokenização e contrato estrutural do root `/`), `test_prompt_behavior.py`, `test_local_prompt_contract.py` |
 | `cyberdeck_shell_completion.h` + `cyberdeck_shell_completion_scan.cpp` (REQ-TAB-01/02/03/05) | `test_shell_completion.cpp` (token sob o cursor, posicao de verbo x caminho, `cd` somente diretorios, cwd virtual com `.`/`..` e `/sdcard` recusado, prefixo comum, zero candidatos, lista truncada, formatacao bounded, `set_line`, consistencia `kPathCommands` x `cyberdeck_shell_help::kCatalog`, varredura real em fixture com ocultos/nome com espaco/symlink/namespaces/limite de candidatos; 242 checks, incluindo a porta de display `cyberdeck_ui_post` contra o shim completo) |
-| `cyberdeck_shell_session.cpp` + `cyberdeck_completion_worker.cpp` + `cyberdeck_ui.cpp` (REQ-TAB-03/04/05) | `test_shell_session.cpp` (sequencia de Tab, segundo Tab lista, zero candidatos, porta assincrona com `directory_only`, token stale/replay/linha editada, porta recusando, Tab literal em SSH/senha/Wi-Fi (fisico e virtual), resultado truncado, cache/reenumeracao, cursor no meio do token, ausencia com BLE dono da entrada; 249 checks), `test_shell_completion.cpp` (metade host do worker: recusa fail-closed de `start`/`enqueue`, `quiesce` e `teardown` idempotentes) e `test_shell_completion_worker_contract.py` (contrato estrutural do corpo ESP_PLATFORM e da porta: lease READ antes da varredura, recusa sem lease, fila nao bloqueante com token/bounds, entrega gated por lifecycle agendada por `cyberdeck_ui_post::post`, join bounded antes de liberar a fila, ordem agendamento->wake e recusa sem wake na porta, worker sem `lv_*`/`esp_lvgl_port`, wiring de start/teardown/bind da UI, com 21 mutacoes rejeitadas) e `test_shell_help`/`kLegacyHelpPinned` para a paridade do inventario de comandos |
+| `cyberdeck_shell_session.cpp` + `cyberdeck_completion_worker.cpp` + `cyberdeck_ui.cpp` (REQ-TAB-03/04/05) | `test_shell_session.cpp` (sequencia de Tab, segundo Tab lista, zero candidatos, porta assincrona com `directory_only`, token stale/replay/linha editada, porta recusando, Tab literal em SSH/senha/Wi-Fi (fisico e virtual), resultado truncado, cache/reenumeracao, cursor no meio do token, ausencia com BLE dono da entrada; 249 checks), `test_shell_completion.cpp` (metade host do worker: recusa fail-closed de `start`/`enqueue`, `quiesce` e `teardown` idempotentes) e `test_shell_completion_worker_contract.py` (contrato estrutural do corpo ESP_PLATFORM e da porta: lease READ antes da varredura, recusa sem lease, fila nao bloqueante com token/bounds, entrega gated por lifecycle agendada por `cyberdeck_ui_post::post`, join bounded antes de liberar a fila, ordem agendamento->wake e recusa sem wake na porta, worker sem `lv_*`/`esp_lvgl_port`, wiring de start/teardown/bind da UI, com 22 mutacoes rejeitadas; A0 (NEG-CLICK-DEINIT-A0-01..15): `cyberdeck_ui_init` NAO chama mais `destroy_ui_resource_handles`/stop/join/free em nenhum dos exits de falha (inclusive `s_keyboard_dispatch.start`): cada um retorna via `ui_init_failed(err)`, que apenas marca `s_ui_init_failed` (sticky) + `s_ui_ready=false` e preserva a UI parcial/alvos sob o display lock ja detido por `app_main`; `ui_ingress_open()` (ready && !falha) fecha teclado/OTA/12 timers E os 5 handlers de touch/edicao (`focused`/`virtual_keyboard_changed`/`terminal_insert`/`terminal_changed`/`terminal_key`/`music_indicator_action`) antes de qualquer acesso/`execute_line` em UI parcial, mantendo o modal/touch fisico normais no boot ok E os callbacks tardios de worker (`on_completion_result`/`on_cat_result` retornam antes de qualquer deref de UI, sem mudar a posse do resultado/buffer) de forma sticky sem esperar worker; `ui_init_failed` tambem chama `cyberdeck_display_click::DRAIN (A1, nao destrutivo): `gate.pending_jobs_` conta jobs (`job_reserved` +1 na reserva ANTES do enfileiramento; `job_freed` -1 exato no free final, zumbi invalidado continua contado) e o injector expoe `drain_pending(budget_ms)` que publica `fence_nowait()` e espera bounded FORA do display lock ate `pending_jobs==0 && in_flight==0 && active_tickets==0` -> `ack`; senao `timeout` retendo jobs/targets para retry com budget novo, sem cancelar/invalidar/liberar/tocar alvo; sem caller em UI/app_main ainda. close_admission_nowait()` -> `gate::fence_nowait()` (store atomico release do `sticky_fence_`, SEM std::mutex e sem aguardar callback) e marca `s_ui_click_ingress_closed`, fechando clique/touch SINTETICO sem afetar touch fisico real; `schedule`/`enter` rechecam o fence atomico ANTES e DENTRO do lock, `resume` nunca rearma depois dele (restart serial nao reabre) e `arm` usa `try_to_lock` (fail-closed com o fence ja publicado quando o mutex esta tomado). IMU: `imu_reader_stop` foi dividido em `imu_reader_stop_lvgl` (SO o timer LVGL, chamado por `app_main` com o display lock detido) + `imu_reader_stop_sensor` (stop/unregister/delete, chamado DEPOIS do unico unlock via `stop_sensor_after_ui_failure`, sem LVGL), mantendo `imu_reader_stop()` como compat fase 1+2 para callers normais; a falha de alocacao do timer em `imu_reader_start` roda SO `imu_reader_stop_lvgl()` e o `app_main` desbloqueia UMA vez e chama `imu_reader_stop_sensor()` fora do lock (reset desse caminho preservado; ampliar sem-reset exige decisao humana). **Estado A0 atual (host, sem device)**: os 5 handlers de touch/edicao (`focused`/`virtual_keyboard_changed`/`terminal_insert`/`terminal_changed`/`terminal_key`) checam `ui_ingress_open` antes de UI; `on_keyboard_event` tambem; SSH/Wi-Fi/BLE so enfileiram e os timers de drenagem sao guardados; `on_completion_result`/`on_cat_result` guardados; `process_ota_confirmation`/`ota_decision_button` guardados. O start-failure do IMU usa so `imu_reader_stop_lvgl` sob lock e `imu_reader_stop_sensor` fora; o reset desse caminho (falha de IMU) e deliberadamente preservado e fica FORA da excecao A0. Clique sintetico in-flight NAO e alcancavel em A0: o unico produtor (`ui.click`/`ui.tap` -> `click_at` -> `schedule_click`) pertence a ponte serial, que so inicia em `cyberdeck_system_apps_start()`; `app_main` retorna no erro de `cyberdeck_ui_init` antes dessa chamada, entao nenhum clique pode estar agendado/em voo quando o fence e publicado; um recheck pos-fence em `send_clicked_async` seria defesa em profundidade para uma futura ponte iniciada antes, classificada **A1**, nao requisito A0; o contrato host pina essa ordem. Sinks `LV_EVENT_CLICKED` fora dos 5 (`header_view::music_clicked`, `music_view` selected/clicked, `screen_off`) nao recebem clique sintetico em A0 (mesma ordem); `screen_off` nem existe no init falho. **Header music RESOLVIDO (coder, 16:3x)**: `music_indicator_action` agora checa `ui_ingress_open()` ANTES de `portal_input_allowed` e de `execute_line("music")`; o contrato host pina essa ordem e PASS (toque fisico normal no boot ok segue funcionando). **`terminal_geometry_changed` = harmless geometry, com evidencia**: e callback `LV_EVENT_SIZE_CHANGED` da surface do terminal e so chama `render_terminal()`, cuja primeira linha e `if (!s_terminal) return;`; `s_terminal` e atribuido em `cyberdeck_ui_init` somente DEPOIS do ultimo `return ui_init_failed(...)` (timers ~3525, `s_terminal_view.create`/`s_editor_view.create` ~3533-3535; assignment ~3537) e nao ha exit de falha depois disso. Assim, em toda falha em que o callback de geometria esteja registrado, `s_terminal` e null e o callback nao toca UI parcial; nao precisa guarda antes do primeiro acesso. O contrato pina render null-first + assignment pos-ultimo-exit + registro em `LV_EVENT_SIZE_CHANGED`. O toque da surface do editor parcial (`pressed`/`released` -> `editor_view_action("scroll")` -> `render_terminal` null-guarded; `resized` -> `layout()` guardado por `surface_`/`status_`) e `begin_touch`/`scroll_from_touch` do terminal (so estado interno valido da view) tambem sao harmless. `music_view` fica `set_visible(false)` ao fim do create e falha parcial chama `destroy()`; `screen_off` nem existe no init falho. A0-14/A0-15 (modal/Enter/Esc/touch fisico real e boot) permanecem **structural-only**; fault-injection LVGL/Tab5 e device pendentes. `destroy_ui_resource_handles` agora e `bool` fail-closed: listener Wi-Fi bounded remove primeiro, `return false` antes de keyboard/completion teardown quando o ACK falha) e `test_shell_help`/`kLegacyHelpPinned` para a paridade do inventario de comandos |
 | `cyberdeck_shell_session.cpp` (`expand_app_file_operand` com dois ramos: VFS `/data|/system` e root-SD lexical, REQ-REL-01..12) + help do manifesto `cyberdeck.image_viewer` | `test_shell_session.cpp` (camadas S: sonda `file_operand_probe` registrada no runtime real prova o operando entregue ao app e a linha preservada em echo, histórico e event log; v1 POS-REL-01..11 e NEG-REL-01..17 (incl. 05/09b/10b/16), 18, 19, 20..24 (incl. 20b), 26..32, 33, 34..41; ramo root-SD POS-REL2-01..04, 07..13, 15..18 e NEG-REL2-01..07, 09..22, 27, 28, 33, 36, 37, 39..41 — cwd `/`, `/imagens`, `/fotos`, `/data2`, `/dev2`, `dev` como subdiretório físico, metadata/`sdcard` recusados como cwd e como primeiro componente, traversal/`.`/`..`/componente vazio/`\`/aspas literais, tetos próprios do ramo (65 B e 17 componentes) contra os 64 B/16 da v1, 128/129 B, UTF-8 e case, orçamento exato de 256/257 bytes, symlink lexical e cwd removido; 375 checks), `test_local_shell.cpp` (`test_top_level_image_targets`: `/imagens/a.bmp` e `/imagens` abrem/listam pelo backend confinado, `..`, `//`, 257 B e diretório de topo trocado por symlink falham; POS-REL2-22/23, NEG-REL2-34/48..51), `test_shell_session_contract.py` (estrutural: TU da sessão sem `stat`/`lstat`/`readlink`/`opendir`/`std::filesystem`, ramo VFS ainda exige namespace + backend de filesystem, metadata em pass-through e orçamento em `install_operand`; também detecta a forma de chamada não qualificada (`stat(`/`open(`); 10 mutações rejeitadas), `test_shell_help.cpp` (golden `TEST-IMG-HELP-02` com o texto novo do parâmetro `image <path>`) e `test_shell_help_contract.py` (`IMAGE_USAGE` reconciliado com o manifesto real) |
 | `event_log_recent.cpp` + Kconfig/log shell | `test_event_log_recent.cpp` (default 20 preservado, capacidade 64, faixa 1..64, wrap/clamp/ordem e canário), `test_event_log_contract.py`, `test_event_log_config_contract.py` (contrato estrutural do anel e binding Kconfig), `test_shell_session.cpp` (parser/sessão e `log lines 40` com 40 eventos) |
 | `cyberdeck_clock.cpp` | `test_clock_formatter.cpp` |
@@ -3494,9 +4338,9 @@ próprio de 2 s para chamadas SD/VFS.
 | `cyberdeck_ui.cpp` (roteamento Enter Wi-Fi) | `wifi_enter_dispatch_contract.py` |
 | `cyberdeck_wifi_menu.cpp` | `test_wifi_menu.cpp` |
 | `cyberdeck_wifi_state_machine.cpp` | `test_wifi_state_machine.cpp` |
-| `cyberdeck_wifi_event_dispatch.cpp` | `test_wifi_event_dispatch.cpp`, `test_wifi_dispatch_contract.py` |
+| `cyberdeck_wifi_event_dispatch.cpp` | `test_wifi_event_dispatch.cpp` (resultado tipado de admissao, incluindo fila cheia sem ACK), `test_wifi_dispatch_contract.py`; isto nao limita a espera do callback ESP nem libera o portal |
 | `cyberdeck_wifi_persistence_queue.cpp` | `test_wifi_persistence_queue.cpp` |
-| `cyberdeck_wifi_persistence_coordinator.cpp` | `test_wifi_persistence_coordination.cpp` |
+| `cyberdeck_wifi_persistence_coordinator.cpp` | `test_wifi_persistence_coordination.cpp` (admissao tipada, producer/persist ACK sob barreira, predrain sticky, retry fail-closed e deadline tick wrap); `wifi_mgr.cpp` consome `admit_got_ip` e diagnostica fila cheia sem expor credenciais |
 | `cyberdeck_terminal_filter.cpp` | `test_terminal_filter.cpp` (inclui `test_remote_prompt_is_preserved_literally`: prompt tipico/variantes/ANSI/UTF-8/`ssh> ` preservados byte a byte, CR e CRLF normalizados em um LF, filtro sem acrescentar quebra; e `test_remote_prompt_survives_partition_invariance`: mesmo texto em qualquer fatiamento, com CR isolado resolvido no flush idempotente) |
 | `cyberdeck_ssh_line_composer.cpp` | `test_ssh_line_composer.cpp` |
 | `cyberdeck_net_coordinator.cpp` | `test_net_coordinator.cpp` |
@@ -3505,7 +4349,7 @@ próprio de 2 s para chamadas SD/VFS.
 | `cyberdeck_ui.cpp` + `cyberdeck_shell_utils.cpp` + `cyberdeck_wifi_audit.cpp` + `cyberdeck_wifi_audit_persistence.cpp` (contrato TDD do fluxo `wifi audit`/`wifi audit save`) | `test_wifi_audit_save.cpp` (comportamental host: renderização silenciosa em `collecting`, linha terminal exata em `ready`/`error`, `<missing>` somente no snapshot final, diretório, timestamp, colisão, sidecars, falhas, rollback e ACK; exercita a implementação de produção) e `test_wifi_audit_save_contract.py` (contrato estrutural de parser/UI, gate de `process_wifi_audit`, renderização once-only, GMT-3 e compatibilidade serial transitiva `exec_ui_type` -> `inject_text_segmented`/`inject_enter` -> `cyberdeck_keyboard_input`, sem hardware) |
 | `screenshot_bmp.cpp` | `test_screenshot_bmp.cpp` |
 | `cyberdeck_window_manager.cpp` + `cyberdeck_window_manager_adapter.cpp` + `cyberdeck_terminal_view.cpp` + `cyberdeck_ui.cpp` + `components/cyberdeck/CMakeLists.txt` + `tests/host/keymap/Makefile` (REQ/AC-8.1..8.7 / TEST-WM-01..07 + TEST-REG-8-BAR, Fase 8) | `test_window_manager.cpp` (comportamental host: superficies, foco, teardown, notificacoes, adaptador contra o shim LVGL completo e `bar_layout_scenario` para a regressão BUG-8-WM-BAR) e `test_window_manager_contract.py` (contrato estrutural: pureza dos headers, `view_context` opaca, LVGL somente no adaptador, `system_bar`/`content` pela raiz composta, linha fixa da barra e coluna flex sem altura explícita no content, teclado virtual em overlay, ordem teardown antes de `deinit`, guardas de limite/handles obsoletos e wiring CMake/Makefile/guard de cobertura) |
-| `cyberdeck_ui.cpp` + `cyberdeck_wifi_survey_export_controller.cpp` | `test_boot_sequence.py`, `test_keyboard_input_contract.py`, `test_ui_resource_contract.py`, `test_wifi_survey_integration_contract.py`, `test_wifi_survey_export_controller.cpp` (TEST-SURVEY-LIFECYCLE/EXPORT) | `test_ui_resource_contract` verifica estruturalmente init/deinit, ownership, 14 fases fail-closed, os 9 timers e preservação dos recursos app-lifetime de export; inclui rollback de aquisição da music view, mas não simula execução FreeRTOS. O contrato de survey verifica wait sequence-matched bounded, drain e delete depois de callback completion ou quarentena em timeout; não exercita runtime FreeRTOS, callback tardio real ou corrida de execução. O teste do controller exercita token, admissão, start e completion retida/publicada em host; inclui ainda `test_local_prompt_contract.py` e `test_wifi_enter_routing_contract.py`. |
+| `cyberdeck_ui.cpp` + `cyberdeck_wifi_survey_export_controller.cpp` + `cyberdeck_wifi_survey_export_lifecycle.cpp` | `test_boot_sequence.py`, `test_keyboard_input_contract.py`, `test_ui_resource_contract.py`, `test_wifi_survey_integration_contract.py`, `test_wifi_survey_quiesce_contract.py`, `test_wifi_survey_export_controller.cpp`, `test_wifi_survey_export_lifecycle.cpp` (TEST-SURVEY-LIFECYCLE/EXPORT, TEST-PORTAL-OWNER-SURVEY-01..04) | `test_ui_resource_contract` verifica estruturalmente init/deinit, ownership, fases fail-closed, timers e preservação dos recursos app-lifetime de export (inclusive `s_wifi_survey_export_done` dobrado na fase existente); o contrato de quiesce valida os caminhos reais da UI: `admit`/`commit` delegando ao lifecycle, enqueue/start_gate/cancel como side effects, sentinela de receive + release da gate, `persisted` antes do resultado e sucesso durável nunca convertido em `failed` com fila cheia, `done` antes do `vTaskDelete(nullptr)`, init sem segundo worker/fence sticky e quiesce sem LVGL. `test_wifi_survey_export_lifecycle` exercita o seam com barreiras (domínio fence/admissão, gated cancelado, ACK de I/O, orçamento zero, timeout sticky, duplo quiesce, clock regressivo). O contrato de survey verifica wait sequence-matched bounded, drain e delete depois de callback completion ou quarentena em timeout; nenhum deles simula runtime FreeRTOS, callback tardio real ou corrida de execução. |
 | `main/app_main.cpp`, `cyberdeck_ui.cpp` | `test_boot_sequence.py` (ordem SD/UI, montagem física `/sdcard` e root virtual `/`) |
 | `imu_reader.cpp` | `imu_sensor_contract.py` (callback Sensor Hub, `sensor_handle_t` obrigatorio para `bsp_sensor_init`, proibicao especifica da leitura direta `imu_acquire_acce(`, timeout/fallback seguro, semaforo estatico nao destruido enquanto callback pode executar, rollback de registro/start/timer, ownership e teardown repetido de handler/sensor/timer, e continuidade da rotacao) |
 | `battery_status.cpp` + `ina226_reader.cpp` + `battery_protection.cpp` + contrato puro `contracts/cyberdeck_battery.h` | `test_battery_contract.cpp` (REQ-BAT-001/002: tensao `bus_voltage_mv`, janela `6000..8100`, saturacao, estados charging/discharging/neutral, zero/indeterminado e ausencia explicita), `test_battery_reader_contract.py` (REQ-BAT-001/002/004/005/006: `0x41`, `0x4527`/`0x0D55`, conversao do registro de tensao, task 1 s, mutex/snapshot, exclusoes, sensor-only, composicao pelo adaptador e nao-fatal; a UI consome a entrada de bateria apenas pelo seam de snapshot do adaptador, `battery_protection_get_policy_snapshot` ou `battery_protection_get_snapshot`, sempre declarado no header do adaptador, e nao pode conter nenhuma referencia direta ao reader INA226, seja chamada ou include), `test_battery_protection.cpp` + `test_battery_protection_contract.py` (politica e adaptador reais, sem hardware) |
@@ -3596,7 +4440,7 @@ helpers privados, entao a regra nao fixa a implementacao interna do adaptador.
 
 | Arquivo | Simbolos/contrato | Papel |
 | --- | --- | --- |
-| `.clang-format`, `.github/workflows/quality-gate.yml`, `tools/coverage_scope_guard.py`, `tests/host/keymap/test_coverage_scope_guard.py` | `quality`, guard de escopo gcovr | Gate usa clang-format 23.1.3, Ruff 0.17.1, gcovr 8.7, Bandit 1.9.4 e checkout v7.0.1 pinado por SHA; agrega testes host e build ESP-IDF 6.1. Mantém os limites globais de cobertura (80% linhas, 90% funções, 50% branches), `coverage_scope_guard.py` fail-closed e allowlist explícita dos adaptadores hardware. A exceção `cyberdeck_usb_audio_host.cpp` é estreita (um único TU de hardware, justificado no próprio guard) e coberta por `test_coverage_scope_guard.py` TEST-COV-013/014. A formatação de `ble_mgr.cpp` valida somente faixas explícitas (incluindo pairing/reconnect) para preservar regiões legadas; ao inserir linhas nesses blocos, mantenha os intervalos alinhados. `cyberdeck_time_sync.cpp` e os shims NetDiag listados no workflow também são validados integralmente conforme clang-format 23.1.3. O step `Prepare ESP-Hosted CPU-staging` roda entre a instalação do ESP-IDF e o build: faz um `idf.py -B build-warmup reconfigure` para materializar `managed_components` (gitignored), tolera o rc apenas quando o log contém `ESP-Hosted CPU-staging is missing or changed` e o componente existe, aplica o patch, revalida com `verify` e remove `build-warmup`; o verify fail-closed do `CMakeLists.txt` permanece ativo no build real. O viewer de imagens tem cobertura própria: `clang-format --dry-run --Werror` integral dos headers/fontes/TUs do viewer (app, bmp, decode, fit, formats, jpeg, list, navigation, png, types, worker_state, view, `cyberdeck_image_source.h` e os `test_image_*`, incluindo formats/jpeg/png/navigation/capture_orientation) e `cppcheck --enable=warning,performance,portability` dos decoders novos (`cyberdeck_image_formats/jpeg/png.cpp` + `cyberdeck_image_navigation.cpp`), com `--suppress=uninitMemberVarNoCtor` restrito ao falso positivo de agregados (`extension_entry`/`chunk_walk`, inicializados em toda construção). Fontes vendorizados em `third_party/` (miniz/TJpgDec) ficam deliberadamente fora de formatação/lint; a proveniência/hashes continuam sob `test_image_decoders_contract`. Os contratos Python do viewer (`test_image_viewer_contract.py`, `test_image_stack_frame_contract.py`) são executados pelo alvo agregado `test`, que é o gate deles (clang-format/cppcheck não se aplicam a Python). Exceção explícita: o contrato novo `tests/host/keymap/test_shell_session_contract.py` também passa por `ruff format --check` e `ruff check --select F` no step de formatação (Ruff 0.17.1), além de continuar executado pelo agregado; os demais testes Python mantêm o estilo legado fora do gate de formatter. Ordem dos steps: format/lint/TSan antes do setup ESP-IDF; depois `Prepare ESP-Hosted CPU-staging` → `Verify LVGL symbol code point map` → `Build firmware` → agregado host + cobertura. O agregado roda **depois** do build porque `test_image_stack_frame_contract` é fail-closed sobre um `build/cyberdeck5.elf` atual e sobre `riscv32-esp-elf-nm`/objdump; a etapa host monta o PATH do host primeiro (sem entradas ESP-IDF/`riscv32-esp-elf`), resolve os bin dirs do toolchain tratando `idf_tools.py export` como **sondagem tolerante** (status/stderr diagnósticos, sem abortar sob `set -e`/`pipefail`), com fallback para `$IDF_TOOLS_PATH/tools`, `~/.espressif/tools` e `command -v`, e os acrescenta **depois** dos bins do host; guards fail-closed exigem `/usr/bin/as` em primeiro lugar e `riscv32-esp-elf-nm` resolvível. O ELF é exigido por caminho. Fail-closed comprovado: sem o ELF o alvo falha com `FAIL: build/cyberdeck5.elf or riscv32-esp-elf-nm not available`, e sem o toolchain o passo host aborta com `riscv32-esp-elf-nm not found after PATH setup`.
+| `.clang-format`, `.github/workflows/quality-gate.yml`, `tools/coverage_scope_guard.py`, `tests/host/keymap/test_coverage_scope_guard.py` | `quality`, guard de escopo gcovr | Gate usa clang-format 23.1.3, Ruff 0.17.1, gcovr 8.7, Bandit 1.9.4 e checkout v7.0.1 pinado por SHA; agrega testes host e build ESP-IDF 6.1. Mantém os limites globais de cobertura (80% linhas, 90% funções, 50% branches), `coverage_scope_guard.py` fail-closed e allowlist explícita dos adaptadores hardware. A exceção `cyberdeck_usb_audio_host.cpp` é estreita (um único TU de hardware, justificado no próprio guard) e coberta por `test_coverage_scope_guard.py` TEST-COV-013/014. O teste de escopo inclui `cyberdeck_serial_click_injector.cpp` no conjunto revisado (23 allowlist entries, sem alterar limiares) e mantém `cyberdeck_wifi_stop_lifecycle.cpp` e `cyberdeck_wifi_start_runner.cpp` em `REQUIRED_COVERED`; remover o TU do conjunto revisado falha o teste. TEST-COV-015 compara o conjunto `REQUIRED_COVERED` do guard com o conjunto revisado do teste (drift de um lado só falha) e TEST-COV-016 prova que allowlistar `cyberdeck_wifi_start_runner.cpp` não o esconde do gate. A formatação de `ble_mgr.cpp` valida somente faixas explícitas (incluindo pairing/reconnect) para preservar regiões legadas; ao inserir linhas nesses blocos, mantenha os intervalos alinhados. `cyberdeck_time_sync.cpp` e os shims NetDiag listados no workflow também são validados integralmente conforme clang-format 23.1.3. O step `Prepare ESP-Hosted CPU-staging` roda entre a instalação do ESP-IDF e o build: faz um `idf.py -B build-warmup reconfigure` para materializar `managed_components` (gitignored), tolera o rc apenas quando o log contém `ESP-Hosted CPU-staging is missing or changed` e o componente existe, aplica o patch, revalida com `verify` e remove `build-warmup`; o verify fail-closed do `CMakeLists.txt` permanece ativo no build real. O viewer de imagens tem cobertura própria: `clang-format --dry-run --Werror` integral dos headers/fontes/TUs do viewer (app, bmp, decode, fit, formats, jpeg, list, navigation, png, types, worker_state, view, `cyberdeck_image_source.h` e os `test_image_*`, incluindo formats/jpeg/png/navigation/capture_orientation) e `cppcheck --enable=warning,performance,portability` dos decoders novos (`cyberdeck_image_formats/jpeg/png.cpp` + `cyberdeck_image_navigation.cpp`), com `--suppress=uninitMemberVarNoCtor` restrito ao falso positivo de agregados (`extension_entry`/`chunk_walk`, inicializados em toda construção). Fontes vendorizados em `third_party/` (miniz/TJpgDec) ficam deliberadamente fora de formatação/lint; a proveniência/hashes continuam sob `test_image_decoders_contract`. Os contratos Python do viewer (`test_image_viewer_contract.py`, `test_image_stack_frame_contract.py`) são executados pelo alvo agregado `test`, que é o gate deles (clang-format/cppcheck não se aplicam a Python). Exceção explícita: o contrato novo `tests/host/keymap/test_shell_session_contract.py` também passa por `ruff format --check` e `ruff check --select F` no step de formatação (Ruff 0.17.1), além de continuar executado pelo agregado; os demais testes Python mantêm o estilo legado fora do gate de formatter. Ordem dos steps: format/lint/TSan antes do setup ESP-IDF; depois `Prepare ESP-Hosted CPU-staging` → `Verify LVGL symbol code point map` → `Build firmware` → agregado host + cobertura. O agregado roda **depois** do build porque `test_image_stack_frame_contract` é fail-closed sobre um `build/cyberdeck5.elf` atual e sobre `riscv32-esp-elf-nm`/objdump; a etapa host monta o PATH do host primeiro (sem entradas ESP-IDF/`riscv32-esp-elf`), resolve os bin dirs do toolchain tratando `idf_tools.py export` como **sondagem tolerante** (status/stderr diagnósticos, sem abortar sob `set -e`/`pipefail`), com fallback para `$IDF_TOOLS_PATH/tools`, `~/.espressif/tools` e `command -v`, e os acrescenta **depois** dos bins do host; guards fail-closed exigem `/usr/bin/as` em primeiro lugar e `riscv32-esp-elf-nm` resolvível. O ELF é exigido por caminho. Fail-closed comprovado: sem o ELF o alvo falha com `FAIL: build/cyberdeck5.elf or riscv32-esp-elf-nm not available`, e sem o toolchain o passo host aborta com `riscv32-esp-elf-nm not found after PATH setup`.
 
 Declaracao de validacao fisica reportada pelo usuario (REQ-HW-01): foram testados
 no firmware gravado `0202b2b` os cenarios de conexao Bluetooth, scan,

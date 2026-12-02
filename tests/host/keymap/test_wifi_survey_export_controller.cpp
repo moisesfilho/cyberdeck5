@@ -19,6 +19,7 @@ struct fake_port final : port {
     int queued{0};
     int commits{0};
     std::uint32_t committed_token{0};
+    bool commit_ok{true};
 
     admission_result admit(std::uint32_t, bool) override {
         if (next_admission != admission_result::accepted)
@@ -29,9 +30,10 @@ struct fake_port final : port {
         return admission_result::accepted;
     }
 
-    void commit(std::uint32_t token) override {
+    bool commit(std::uint32_t token) override {
         ++commits;
         committed_token = token;
+        return commit_ok;
     }
 };
 
@@ -177,6 +179,31 @@ void admitted_terminal_failure_and_stale_handoff() {
     pump_failure(token);
     require(!flow.busy() && failure_reports == 1, "replayed failure handoff cannot report or release a second time");
 }
+
+/* TEST-PORTAL-OWNER-SURVEY-01/04 (NEG-SURVEY-QUIESCE-01/02/10): the fence may
+ * close between admit and commit.  The controller resolves the token as an
+ * explicit terminal (no false success, no durable report) and never leaves
+ * active_ stuck, so the next confirmation can be armed and accepted. */
+void fence_refused_commit_resolves_token() {
+    fake_port output;
+    output.commit_ok = false;
+    controller flow(output);
+    require(flow.request_confirmation(false, 100), "confirmation armed before the fence");
+    require(flow.confirm(false, 0) == admission_result::cancelled, "a refused commit is reported as cancelled");
+    require(!flow.busy(), "a refused commit must not leave active_ stuck");
+    require(!flow.confirmation_pending(), "the refused confirmation is consumed");
+    require(output.commits == 1, "commit is attempted exactly once");
+    require(!flow.started(output.committed_token), "a cancelled token never starts");
+    require(flow.complete(output.committed_token, true) == completion_result::ignored,
+            "a cancelled token never reports durable success");
+    require(flow.fail_admitted(output.committed_token) == completion_result::ignored,
+            "a cancelled token has no late failure transition");
+    output.queued = 0;
+    output.commit_ok = true;
+    require(flow.request_confirmation(false, 200), "a new confirmation can be armed");
+    require(flow.confirm(false, 1) == admission_result::accepted, "the next token is accepted");
+    require(flow.busy(), "the accepted token is active");
+}
 } // namespace
 
 int main() {
@@ -186,5 +213,6 @@ int main() {
     lifecycle_and_ack();
     rejected_and_stale_transitions();
     admitted_terminal_failure_and_stale_handoff();
+    fence_refused_commit_resolves_token();
     std::puts("wifi survey export controller: PASS");
 }

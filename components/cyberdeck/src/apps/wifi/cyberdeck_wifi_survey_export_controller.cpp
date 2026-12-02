@@ -31,11 +31,19 @@ admission_result controller::confirm(bool masked, std::uint64_t now_ms) {
     const admission_result result = output_.admit(token, masked_);
     if (result != admission_result::accepted)
         return result;
+    confirmation_ = false;
+    if (!output_.commit(token)) {
+        /* Fence closed between admit and commit: the job never reaches
+         * persist_document, so the token is resolved here as terminal instead
+         * of leaving active_ stuck (no false success, no durable report). */
+        active_ = false;
+        started_ = false;
+        active_token_ = 0;
+        return admission_result::cancelled;
+    }
     active_ = true;
     started_ = false;
     active_token_ = token;
-    confirmation_ = false;
-    output_.commit(token);
     return result;
 }
 

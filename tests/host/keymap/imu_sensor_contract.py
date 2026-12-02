@@ -85,23 +85,42 @@ def main() -> int:
             "sensor-start failure must unregister the owned handler", failures)
     require("s_sensor = sensor;" in start,
             "sensor ownership must be published only after sensor start succeeds", failures)
+    # A0: a falha de alocacao do timer faz SO a fase LVGL dentro do start (o
+    # display lock esta detido); o caller para/apaga o sensor FORA do lock.
     require("s_rotation_timer = lv_timer_create" in start and
             "if (s_rotation_timer == nullptr)" in start and
-            "imu_reader_stop();" in start,
-            "timer allocation failure must roll back the started sensor", failures)
+            "imu_reader_stop_lvgl();" in start and "imu_reader_stop();" not in start,
+            "A0: timer allocation failure must roll back only the LVGL phase; the sensor "
+            "cleanup happens outside the display lock", failures)
+    app_main = (ROOT / "main/app_main.cpp").read_text(encoding="utf-8")
+    imu_fail = app_main[app_main.index("err = imu_reader_start(display);"):]
+    imu_fail = imu_fail[:imu_fail.index("err = cyberdeck_ui_init();")]
+    require(imu_fail.count("bsp_display_unlock();") == 1 and
+            imu_fail.index("bsp_display_unlock();") < imu_fail.index("imu_reader_stop_sensor();"),
+            "A0: IMU start failure must unlock exactly once BEFORE the sensor stop", failures)
+    require("lv_timer_del" not in imu_fail,
+            "A0: IMU start failure must not touch LVGL after the unlock", failures)
     require("if (s_sensor != nullptr || s_rotation_timer != nullptr)" in start,
             "duplicate start must fail closed while owned resources remain", failures)
-    require("if (s_rotation_timer != nullptr)" in stop and
-            "s_rotation_timer = nullptr;" in stop,
-            "stop must delete and clear the owned LVGL timer", failures)
-    require_before(stop, "lv_timer_del(s_rotation_timer)", "iot_sensor_stop(s_sensor)",
-                   "timer must be torn down before sensor callbacks are stopped", failures)
-    require_before(stop, "iot_sensor_stop(s_sensor)", "iot_sensor_handler_unregister",
+    # A0: o teardown foi dividido em duas fases para o caller de app_main poder
+    # apagar o timer SOB o display lock e parar o sensor DEPOIS do unlock.
+    stop_lvgl = function_body(source, 'extern "C" void imu_reader_stop_lvgl(void)')
+    stop_sensor = function_body(source, 'extern "C" void imu_reader_stop_sensor(void)')
+    require("if (s_rotation_timer != nullptr)" in stop_lvgl and
+            "s_rotation_timer = nullptr;" in stop_lvgl and
+            "iot_sensor" not in stop_lvgl,
+            "A0 phase 1 must delete/clear only the owned LVGL timer", failures)
+    require_before(stop_sensor, "iot_sensor_stop(s_sensor)", "iot_sensor_handler_unregister",
                    "sensor stream must stop before handler unregister", failures)
-    require_before(stop, "iot_sensor_handler_unregister", "iot_sensor_delete(s_sensor)",
+    require_before(stop_sensor, "iot_sensor_handler_unregister", "iot_sensor_delete(s_sensor)",
                    "handler must be unregistered before sensor deletion", failures)
-    require("s_sensor = nullptr;" in stop and "s_display = nullptr;" in stop,
+    require("s_sensor = nullptr;" in stop_sensor and "s_display = nullptr;" in stop_sensor,
             "repeated teardown must clear all published IMU ownership", failures)
+    require("imu_reader_stop_lvgl();" in stop and "imu_reader_stop_sensor();" in stop and
+            stop.index("imu_reader_stop_lvgl();") < stop.index("imu_reader_stop_sensor();"),
+            "imu_reader_stop must run the LVGL phase before the sensor phase", failures)
+    require("lv_timer_del" not in stop_sensor,
+            "A0 phase 2 must not call LVGL (runs after the display unlock)", failures)
     require("LV_DISPLAY_ROTATION_0" in source and "orientation_from_accel" in source,
             "initial orientation must use a safe rotation-0 fallback and mapping", failures)
     require(re.search(r"orientation_set_current\(\s*initial_rotation\s*\)", source) is not None,

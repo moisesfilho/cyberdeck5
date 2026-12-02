@@ -129,8 +129,9 @@ def check_handlers(server):
             "authentication must precede the enqueue")
     require("std::malloc(sizeof(job))" in type_body,
             "the command body must be heap-backed and bounded by the job limit")
-    require("xQueueSend(s_queue, &item, 0)" in type_body,
-            "the enqueue must never block the HTTP task")
+    require("xQueueSend(s_queue, &queued, 0)" in type_body or
+            "xQueueSend(s_queue, &item, 0)" in type_body,
+            "the enqueue must never block the HTTP task (zero-wait send)")
     require("req->content_len > k_max_text_bytes" in type_body,
             "the handler must bound the request body")
     require('"Connection", "close"' in type_body,
@@ -154,14 +155,18 @@ def check_handlers(server):
 
     worker = function_body(ce, "void control_task")
     require("inject_event" in worker,
-            "the worker must deliver events through the retrying helper")
+            "the worker must deliver events through the bounded helper")
     deliver = function_body(ce, "bool inject_event")
-    require("cyberdeck_keyboard_submit_reporting" in deliver,
-            "injection must submit with consumption reporting")
-    require("cyberdeck_keyboard_wait_delivered" in deliver,
-            "each event must be confirmed before the next is submitted")
-    require("k_inject_attempts" in deliver,
-            "a rejected submission must be retried a bounded number of times")
+    require("cyberdeck_control_input::inject" in deliver,
+            "injection must use the per-event token gateway")
+    require("control_keyboard_session()" in deliver,
+            "the worker must use its own app-lifetime keyboard session")
+    require("cyberdeck_keyboard_submit_reporting" not in deliver,
+            "injection must not use the legacy reporting API")
+    require("cyberdeck_keyboard_wait_delivered" not in deliver,
+            "injection must wait by token, not the global legacy signal")
+    require("k_inject_attempts" not in deliver,
+            "D1-08 injection must not retry a rejected/timeout event")
     require("screen_off_is_active()" in worker,
             "the worker must refuse to inject over the protection overlay")
     require("vTaskDelay" in worker, "the worker must pace the injection")
