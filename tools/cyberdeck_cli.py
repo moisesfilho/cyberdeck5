@@ -301,6 +301,10 @@ def build_request(args) -> dict:
         return {"type": "screen.status"}
     if args.command == "screen.wake":
         return {"type": "screen.wake"}
+    if args.command == "portal.debug_fail":
+        if args.count < 0 or args.count > 999999:
+            raise ValueError("portal.debug_fail: count precisa estar em 0..999999")
+        return {"type": "portal.debug_fail", "gate": args.gate, "count": args.count}
     if args.command == "fs.write":
         validate_fs_write_path(args.path)
         data = read_fs_write_input(args)
@@ -489,6 +493,13 @@ def make_parser() -> argparse.ArgumentParser:
         "screen.wake",
         help="religa a tela se a protecao estiver ativa ({\"woke\":<bool>})",
     )
+    p_fail = sub.add_parser(
+        "portal.debug_fail",
+        help="DIAGNOSTICO (build com CONFIG_CYBERDECK_PORTAL_FAULT_INJECTION): "
+        "forca N falhas de fechamento no gate indicado",
+    )
+    p_fail.add_argument("gate", choices=["listener", "gate", "restore", "surface"])
+    p_fail.add_argument("--count", type=int, default=1, help="falhas forcadas (0 desarma)")
     p_fs = sub.add_parser(
         "fs.write",
         help="grava ate 2048 bytes Base64 em /sdcard (atomico; REQ-001..REQ-011)",

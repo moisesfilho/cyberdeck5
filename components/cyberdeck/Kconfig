@@ -8,4 +8,14 @@ menu "Cyberdeck"
             Maximum number of recent event log lines displayed by the
             `log` shell command. The valid range is 1 through 64.
 
+    config CYBERDECK_PORTAL_FAULT_INJECTION
+        bool "Portal close fault injection (diagnostics)"
+        default n
+        help
+            Exposes the `portal.debug_fail` command on the USB Serial-JTAG
+            bridge to force the next portal close attempts to fail at one gate
+            (listener, gate, restore, surface), so the pending-close recovery
+            can be exercised on the device. Default off: a release build has
+            neither the command nor the hook.
+
 endmenu

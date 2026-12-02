@@ -649,6 +649,27 @@ disponível em origem HTTP da LAN); a listagem é paginada e escapa JSON.
 `stop()` fecha a admissão, para o listener, drena operações e libera o grant;
 erro retém o grant para impedir reabertura prematura do SD normal. O ciclo real
 (abrir, site, fechar, reabrir) foi validado no Tab5 em 01/dez/2026.
+`cyberdeck_portal_close_runner.{h,cpp}` concentra as duas decisões do
+fechamento que antes viviam no worker ESP-only: o que o resultado de uma
+tentativa implica (`release` vs. pendência anunciada/silenciosa) e quando a
+retentativa é devida (período, wrap de tick, nenhuma repetição depois de
+`complete`, período 0 nunca gira). O relógio é injetado, então
+`test_portal_close_runner` exercita no host a recuperação que o hardware não
+consegue provocar: cinco falhas de superfície seguidas, retentativa até
+`complete`, liberação única e nova sessão sem estado pendente.
+`cyberdeck_portal_fault_injection.{h,cpp}` é o módulo puro da injeção de
+diagnóstico (tokens `listener`/`gate`/`restore`/`surface`, orçamento que se
+desarma sozinho), coberto por `test_portal_fault_injection`.
+`CONFIG_CYBERDECK_PORTAL_FAULT_INJECTION` (Kconfig, default **n**) habilita o
+comando `portal.debug_fail <gate> --count N` na ponte USB: o worker consome uma
+falha por tentativa e sobrescreve o resultado do gate **depois** de ele rodar de
+verdade. O comando, o gancho e a declaração no header existem apenas dentro do
+`#if` da opção, e o contrato estrutural falha se algum deles escapar do guard.
+Validado no Tab5 (fw 1.21.0 + opção ligada): `surface --count 2`, um toque em
+Fechar, `Portal pendente` e recuperação automática em ~1–2 s, `:8081` fora,
+`:80`/`:8080` de volta, uptime monotônico; no release (opção desligada) o
+comando responde `unknown_type`.
+
 `test_portal_http_contract.py` fixa o que só o adapter HTTP pode errar: fence
 de peer LAN + grant autorizado em toda rota, cookie de sessão e CSRF
 (comparação em tempo constante), 409 sem sobrescrita em upload e mkdir, upload
@@ -657,18 +678,18 @@ limpeza de sessão/CSRF/credencial em `stop()`. A TU em si é allowlistada no
 `coverage_scope_guard` porque depende de `esp_http_server`/LWIP/FreeRTOS.
 `cyberdeck_portal_close_policy.h` decide o resultado de cada tentativa de
 fechamento: só `complete` libera o app, esconde a tela e rearma o handoff;
-`retry_listener`/`retry_gate`/`retry_restore` mantêm a tela com **Fechar**
-reabilitado e uma linha explicando o motivo (inclusive o nome do owner que
-falhou). Além do toque, o próprio worker repete a sequência a cada 1 s
-(`should_retry_now`/`s_close_state`) enquanto o último outcome não for
+`retry_listener`/`retry_gate`/`retry_restore`/`retry_surface` mantêm a tela
+com **Fechar** reabilitado e uma linha explicando o motivo (inclusive o nome do
+owner que falhou, quando a falha é de restauração). Além do toque, o próprio worker repete a sequência a cada 1 s
+(`close_runner::runner::due`/`publish`) enquanto o último outcome não for
 `complete`; a recuperação não depende de o botão estar visível, cenário em que
 a UI recusa novos pedidos de fechamento. A retentativa automática roda
 `close_portal(false)`: refaz a tela e as etapas, mas não reanuncia a falha no
-terminal uma vez por segundo. Cada tentativa publica o outcome em
-`s_close_state` antes de ramificar, então uma retentativa que finalmente
-confirma grava `complete` e para; `finalize_open()` zera o estado ao ativar um
-novo portal, para nenhum pendente de uma sessão anterior fechar o portal
-seguinte.
+terminal uma vez por segundo (nem a mensagem genérica nem o detalhe do owner).
+Cada tentativa publica o outcome no runner antes de ramificar, então uma
+retentativa que finalmente confirma grava `complete` e para;
+`finalize_open()` chama `clear()` ao ativar um novo portal, para nenhum pendente
+de uma sessão anterior fechar o portal seguinte.
 `restore_owners()` rastreia por bit quais owners foram realmente quiescidos e só
 considera a restauração completa quando todos os bits voltaram. O log
 persistente é o único que exige repetir a **chamada** de retomada

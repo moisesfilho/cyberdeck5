@@ -1,5 +1,6 @@
 build/
 build-warmup/
+build-diag/
 managed_components/
 dependencies.lock
 sdkconfig

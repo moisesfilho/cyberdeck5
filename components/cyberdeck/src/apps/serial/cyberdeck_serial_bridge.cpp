@@ -29,6 +29,8 @@
 #include "apps/control/cyberdeck_control_server.h"
 #include "apps/music/cyberdeck_music_app.h"
 #include "apps/ota/cyberdeck_ota.h"
+#include "apps/portal/cyberdeck_portal_fault_injection.h"
+#include "apps/portal/cyberdeck_portal_lifecycle.h"
 #include "apps/system/cyberdeck_recovery.h"
 #include "apps/wifi/wifi_mgr.h"
 #include "bsp/esp-bsp.h"
@@ -557,8 +559,8 @@ std::string error_name(dispatch_error err) {
     return "internal";
 }
 
-const std::vector<std::string> k_request_fields = {"rid",    "type", "text",     "x",    "y",      "target",
-                                                   "symbol", "path", "data_b64", "size", "cursor", "limit"};
+const std::vector<std::string> k_request_fields = {"rid",  "type",     "text", "x",      "y",     "target", "symbol",
+                                                   "path", "data_b64", "size", "cursor", "limit", "gate",   "count"};
 
 bool get_field(const std::vector<json_field> &fields, const std::string &name, json_field &out) {
     for (std::size_t i = 0; i < k_request_fields.size() && i < fields.size(); ++i) {
@@ -705,13 +707,36 @@ bool parse_ndjson_line(const char *data, std::size_t len, request &out, dispatch
     }
     out.type = type_f.s;
 
-    static const char *const k_known[] = {"ping",          "ui.echo",     "ui.clear",          "ui.click",
-                                          "ui.tap",        "ui.type",     "ui.dump",           "term.dump",
-                                          "screen.shot",   "screen.dump", "sys.info",          "wifi.status",
-                                          "wifi.scan",     "events.read", "fs.write",          "sys.safe_mode.clear",
-                                          "screen.status", "screen.wake", "music.diagnostics", "music.trace",
-                                          "music.status",  "music.scan",  "ui.escape",         "ota.key",
-                                          "control.key"};
+    static const char *const k_known[] = {
+        "ping",
+        "ui.echo",
+        "ui.clear",
+        "ui.click",
+        "ui.tap",
+        "ui.type",
+        "ui.dump",
+        "term.dump",
+        "screen.shot",
+        "screen.dump",
+        "sys.info",
+        "wifi.status",
+        "wifi.scan",
+        "events.read",
+        "fs.write",
+        "sys.safe_mode.clear",
+        "screen.status",
+        "screen.wake",
+        "music.diagnostics",
+        "music.trace",
+        "music.status",
+        "music.scan",
+        "ui.escape",
+        "ota.key",
+        "control.key",
+#if CONFIG_CYBERDECK_PORTAL_FAULT_INJECTION
+        "portal.debug_fail",
+#endif
+    };
     bool known = false;
     for (const char *k : k_known) {
         if (out.type == k) {
@@ -2281,6 +2306,33 @@ device_result device_exec(const request &req, const std::vector<json_field> &fie
                        : err_result(req, dispatch_error::internal, "recovery indisponivel");
         return d;
     }
+#if CONFIG_CYBERDECK_PORTAL_FAULT_INJECTION
+    if (req.type == "portal.debug_fail") {
+        d.handled = true;
+        json_field gate_f;
+        if (!get_field(fields, "gate", gate_f) || gate_f.k != json_field::kind::string) {
+            d.result = err_result(req, dispatch_error::invalid_payload, "gate required");
+            return d;
+        }
+        std::uint32_t count = 0;
+        json_field count_f;
+        if (get_field(fields, "count", count_f) &&
+            (count_f.k != json_field::kind::number ||
+             !cyberdeck_portal::fault_injection::parse_count(count_f.raw.c_str(), count_f.raw.size(), count))) {
+            /* Strict decimal only: -1 / 1.5 / 1e3 would otherwise wrap or be
+             * truncated into an unintended number of attempts. */
+            d.result = err_result(req, dispatch_error::invalid_payload, "count must be 0..999999");
+            return d;
+        }
+        char body[96]{};
+        if (!cyberdeck_portal::lifecycle::debug_arm_close_fault(gate_f.s.c_str(), count, body, sizeof(body))) {
+            d.result = err_result(req, dispatch_error::invalid_payload, "unknown gate");
+            return d;
+        }
+        d.result = ok_result(req, body);
+        return d;
+    }
+#endif
     if (req.type == "control.key") {
         d.handled = true;
         char secret[cyberdeck_control::k_serial_key_chars]{};

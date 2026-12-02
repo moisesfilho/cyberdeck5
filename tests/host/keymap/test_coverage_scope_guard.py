@@ -102,6 +102,8 @@ REQUIRED_COVERED = frozenset({
     "components/cyberdeck/src/apps/portal/cyberdeck_portal_mdelete.cpp",
     "components/cyberdeck/src/apps/portal/cyberdeck_portal_upload.cpp",
     "components/cyberdeck/src/apps/portal/cyberdeck_portal_handoff.cpp",
+    "components/cyberdeck/src/apps/portal/cyberdeck_portal_close_runner.cpp",
+    "components/cyberdeck/src/apps/portal/cyberdeck_portal_fault_injection.cpp",
     "components/cyberdeck/src/apps/portal/cyberdeck_portal_launch_adapter.cpp",
     "components/cyberdeck/src/apps/portal/cyberdeck_portal_input_fence.cpp",
     "components/cyberdeck/src/apps/portal/cyberdeck_portal_click_gate.cpp",

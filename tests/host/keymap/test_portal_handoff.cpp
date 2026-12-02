@@ -774,52 +774,6 @@ void test_close_policy_requires_every_confirmation() {
     CHECK(std::string(cyberdeck_portal::close_policy::retry_message(outcome::complete)).empty());
 }
 
-/* TEST-PORTAL-CLOSE-RETRY-01: a pending close is retried by the owner until it
- * completes. Failure repetition must never consume the retry path: the same
- * decision keeps arming until a fully confirmed close arrives. */
-void test_pending_close_retries_until_confirmed() {
-    using cyberdeck_portal::close_policy::evaluate;
-    using cyberdeck_portal::close_policy::outcome;
-    using cyberdeck_portal::close_policy::should_retry_now;
-    // Surface keeps refusing the display lock: five pending attempts in a row.
-    for (int attempt = 0; attempt < 5; ++attempt) {
-        const auto pending = evaluate(true, true, true, false);
-        CHECK(pending == outcome::retry_surface);
-        CHECK(should_retry_now(pending, 1000, 1000));
-        CHECK(!should_retry_now(pending, 999, 1000));
-    }
-    // The lock finally answers: the same decision now completes and stops.
-    const auto done = evaluate(true, true, true, true);
-    CHECK(done == outcome::complete);
-    CHECK(!should_retry_now(done, 1000, 1000));
-    CHECK(!should_retry_now(done, 100000, 1000));
-    // A zero period can never spin.
-    CHECK(!should_retry_now(outcome::retry_gate, 10, 0));
-}
-
-/* TEST-PORTAL-CLOSE-STATE-01: the published state is what arms or stops the
- * worker retry. A close that finally confirms must publish complete, so the
- * same boot can open (and later close) another portal without a stale retry. */
-void test_published_close_state_clears_after_success() {
-    using cyberdeck_portal::close_policy::evaluate;
-    using cyberdeck_portal::close_policy::outcome;
-    using cyberdeck_portal::close_policy::should_retry_now;
-
-    outcome published = outcome::complete;
-    // 1. First attempt: the surface refuses; the published state keeps it armed.
-    published = evaluate(true, true, true, false);
-    CHECK(published == outcome::retry_surface);
-    CHECK(should_retry_now(published, 1000, 1000));
-    // 2. Retry confirms: the published state must now be complete and stop.
-    published = evaluate(true, true, true, true);
-    CHECK(published == outcome::complete);
-    CHECK(!should_retry_now(published, 1000, 1000));
-    CHECK(!should_retry_now(published, 60000, 1000));
-    // 3. A new portal opens clean; nothing pending survives the new session.
-    published = outcome::complete;
-    CHECK(!should_retry_now(published, 5000, 1000));
-}
-
 int main() {
     test_canonical_order_and_one_sequence();
     test_each_step_failure_is_terminal_and_ordered();
@@ -837,8 +791,6 @@ int main() {
     test_reset_rearms_exactly_one_more_sequence();
     test_reset_after_failure_allows_one_retry();
     test_close_policy_requires_every_confirmation();
-    test_pending_close_retries_until_confirmed();
-    test_published_close_state_clears_after_success();
     if (failures)
         return 1;
     std::puts("PASS: cyberdeck_portal_handoff");

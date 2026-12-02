@@ -45,6 +45,23 @@ def before(source: str, first: str, second: str, message: str) -> None:
     require(source.index(first) < source.index(second), message)
 
 
+Fault_gate = "#if CONFIG_CYBERDECK_PORTAL_FAULT_INJECTION"
+
+
+def fault_blocks(source: str) -> list[str]:
+    """Bodies of every `#if CONFIG_CYBERDECK_PORTAL_FAULT_INJECTION` block."""
+    blocks: list[str] = []
+    index = 0
+    while True:
+        start = source.find(Fault_gate, index)
+        if start < 0:
+            return blocks
+        end = source.find("#endif", start)
+        require(end >= 0, "an injection block without its #endif")
+        blocks.append(source[start:end])
+        index = end
+
+
 def main() -> int:
     lifecycle = LIFECYCLE.read_text(encoding="utf-8")
     header = HEADER.read_text(encoding="utf-8")
@@ -220,17 +237,17 @@ def main() -> int:
     )
     before(
         close,
-        "if (close_policy::complete(outcome))",
+        "if (action == close_runner::action::release)",
         "release_portal()",
         "a pending close must not finish the portal",
     )
     before(
         close,
-        "if (close_policy::complete(outcome))",
+        "if (action == close_runner::action::release)",
         "rearm_sequence()",
         "a pending close must never rearm a new sequence",
     )
-    pending = close[close.index("if (close_policy::complete(outcome))") :]
+    pending = close[close.index("if (action == close_runner::action::release)") :]
     require(
         "show_failed_bounded()" in pending and "retry_message" in pending,
         "a pending close must retry the surface transition and explain itself",
@@ -340,10 +357,10 @@ def main() -> int:
         "the worker must be the only caller of the sequences",
     )
     require(
-        "close_policy::should_retry_now(" in task and "s_close_state" in task,
+        "s_close_runner.due(now_ms())" in task,
         "a pending close must be retried by the worker on idle ticks",
     )
-    retry = task[task.index("should_retry_now(") :]
+    retry = task[task.index("s_close_runner.due(") :]
     require(
         "close_portal(false);" in retry,
         "the idle retry must run the same close sequence, without re-announcing it",
@@ -352,8 +369,49 @@ def main() -> int:
         "close_portal(true)" in lifecycle or "close_portal();" in lifecycle,
         "an explicit close must keep announcing its failure",
     )
+    # --- diagnostics fault injection stays out of a release build ----------
+    kconfig = (ROOT / "components/cyberdeck/Kconfig").read_text(encoding="utf-8")
     require(
-        "s_close_state.store(outcome" in lifecycle,
+        "config CYBERDECK_PORTAL_FAULT_INJECTION" in kconfig,
+        "the close-fault injection must be a Kconfig option",
+    )
+    option = kconfig[kconfig.index("config CYBERDECK_PORTAL_FAULT_INJECTION") :]
+    option = option[: option.index("endmenu") if "endmenu" in option else len(option)]
+    require(
+        "default n" in option,
+        "the injection must default to off: a release build cannot expose it",
+    )
+    attempt_hooks = [
+        b
+        for b in fault_blocks(lifecycle)
+        if all(token in b for token in ("gate::listener", "gate::surface"))
+    ]
+    require(
+        len(attempt_hooks) == 1,
+        "the gate override must live in exactly one guarded block",
+    )
+    for expected in ("gate::listener", "gate::gate", "gate::restore", "gate::surface"):
+        require(
+            expected in attempt_hooks[0],
+            f"the injection must be able to fail every gate ({expected})",
+        )
+    require(
+        any("debug_arm_close_fault(" in b for b in fault_blocks(header)),
+        "the diagnostics entry point must be guarded in the header too",
+    )
+    bridge = (
+        ROOT / "components/cyberdeck/src/apps/serial/cyberdeck_serial_bridge.cpp"
+    ).read_text(encoding="utf-8")
+    require(
+        any('"portal.debug_fail"' in b for b in fault_blocks(bridge)),
+        "the serial command must exist only inside the guarded block",
+    )
+    require(
+        bridge.count('"portal.debug_fail"') == 2,
+        "the serial command needs exactly one allowlist entry and one handler",
+    )
+    require(
+        "s_close_runner.publish(outcome" in lifecycle,
         "every close attempt must publish its outcome for the retry decision",
     )
     # The outcome must be published on BOTH paths of a close, before the branch:
@@ -366,21 +424,21 @@ def main() -> int:
         publish = body(lifecycle, marker)
         before(
             publish,
-            "s_close_state.store(outcome",
+            "s_close_runner.publish(outcome",
             "if (",
             f"{marker} must publish its outcome before branching",
         )
         require(
-            publish.count("s_close_state.store(outcome") == 1,
+            publish.count("s_close_runner.publish(outcome") == 1,
             f"{marker} must publish the outcome exactly once",
         )
         require(
-            "s_close_state.store(close_policy::outcome::complete" not in publish,
+            "close_policy::outcome::complete" not in publish,
             f"{marker} must publish the real outcome, never a hardcoded complete",
         )
     opened = body(lifecycle, "bool finalize_open() {")
     require(
-        "s_close_state.store(close_policy::outcome::complete" in opened,
+        "s_close_runner.clear(now_ms())" in opened,
         "an active portal must not inherit a pending close from a previous session",
     )
     require("s_stopping.load" in task, "the worker must honor the deinit fence")

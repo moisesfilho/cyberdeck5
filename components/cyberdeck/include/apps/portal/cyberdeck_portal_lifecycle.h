@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 
 namespace cyberdeck_portal::lifecycle {
 
@@ -41,6 +42,13 @@ void stop();
 bool request_open();
 bool request_close();
 bool active();
+#if CONFIG_CYBERDECK_PORTAL_FAULT_INJECTION
+/* Diagnostics only (Kconfig, default off): forces `count` close attempts to
+ * fail at `gate` — "listener", "gate", "restore" or "surface". `count == 0`
+ * disarms. Writes the armed state as JSON into `json`; false means the gate
+ * token is unknown. The hook disappears entirely when the option is off. */
+bool debug_arm_close_fault(const char *gate, std::uint32_t count, char *json, std::size_t capacity);
+#endif
 #else
 inline bool start(const ui_ports &) {
     return false;

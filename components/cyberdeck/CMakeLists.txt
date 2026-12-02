@@ -150,6 +150,8 @@ idf_component_register(
         "src/apps/portal/cyberdeck_portal_mdelete.cpp"
         "src/apps/portal/cyberdeck_portal_upload.cpp"
         "src/apps/portal/cyberdeck_portal_handoff.cpp"
+        "src/apps/portal/cyberdeck_portal_close_runner.cpp"
+        "src/apps/portal/cyberdeck_portal_fault_injection.cpp"
         "src/apps/portal/cyberdeck_portal_input_fence.cpp"
         "src/apps/portal/cyberdeck_portal_click_gate.cpp"
         "src/apps/portal/cyberdeck_portal_launch_adapter.cpp"

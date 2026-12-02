@@ -6,6 +6,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <limits>
 #include <mutex>
@@ -15,6 +16,8 @@
 #include "apps/ota/cyberdeck_ota.h"
 #include "apps/portal/cyberdeck_portal_app.h"
 #include "apps/portal/cyberdeck_portal_close_policy.h"
+#include "apps/portal/cyberdeck_portal_close_runner.h"
+#include "apps/portal/cyberdeck_portal_fault_injection.h"
 #include "apps/portal/cyberdeck_portal_handoff.h"
 #include "apps/portal/cyberdeck_portal_http.h"
 #include "apps/portal/cyberdeck_portal_input_fence_ui.h"
@@ -35,6 +38,7 @@
 #include "platform/display/cyberdeck_ui.h"
 #include "platform/logging/event_log.h"
 #include "platform/storage/cyberdeck_sd_io_coordinator.h"
+#include "sdkconfig.h"
 
 namespace cyberdeck_portal::lifecycle {
 namespace {
@@ -93,8 +97,27 @@ std::atomic<std::uint32_t> s_quiesced{0};
  * pending close is diagnosable without a serial monitor. */
 std::atomic<std::uint32_t> s_restore_failed{0};
 /* A close that did not complete stays armed: the worker retries it on idle
- * ticks, independent of the UI, until every gate confirms. */
-std::atomic<close_policy::outcome> s_close_state{close_policy::outcome::complete};
+ * ticks, independent of the UI, until every gate confirms. The runner owns both
+ * decisions (release vs. pending, and when a retry is due) and is only touched
+ * under s_finalize_mutex. */
+close_runner::runner s_close_runner{};
+
+std::uint32_t now_ms() {
+    return static_cast<std::uint32_t>(pdTICKS_TO_MS(xTaskGetTickCount()));
+}
+
+#if CONFIG_CYBERDECK_PORTAL_FAULT_INJECTION
+/* Diagnostics only: an explicitly armed fault, never a random one. The worker
+ * takes one failure per close attempt, so `count` failures are consumed by
+ * `count` attempts and the injection disarms itself. */
+std::mutex s_fault_mutex;
+fault_injection::state s_fault{};
+
+bool fault_take(fault_injection::gate target) {
+    std::lock_guard<std::mutex> lock(s_fault_mutex);
+    return fault_injection::take(s_fault, target);
+}
+#endif
 
 const char *owner_name(std::uint32_t bit) {
     switch (bit) {
@@ -458,7 +481,7 @@ bool finalize_open() {
     s_portal_active.store(true);
     s_open_in_flight.store(false);
     /* A new session starts clean: no close is pending for this portal. */
-    s_close_state.store(close_policy::outcome::complete, std::memory_order_release);
+    s_close_runner.clear(now_ms());
     return true;
 }
 
@@ -522,12 +545,25 @@ bool reopen_gate() {
 close_policy::outcome attempt_close(bool rollback, bool announce = true) {
     if (rollback && s_ports.show_failed != nullptr)
         s_ports.show_failed(s_ports.context);
-    const bool stopped = http::stop() == ESP_OK;
-    const bool reopened = stopped && reopen_gate();
-    const bool restored = reopened && restore_owners();
+    bool stopped = http::stop() == ESP_OK;
+    bool reopened = stopped && reopen_gate();
+    bool restored = reopened && restore_owners();
     /* The surface is the last gate: releasing the app while the portal is still
      * on screen would leave a visible portal with no owner. */
-    const bool surface = stopped && reopened && restored && finish_surface_bounded();
+    bool surface = stopped && reopened && restored && finish_surface_bounded();
+#if CONFIG_CYBERDECK_PORTAL_FAULT_INJECTION
+    /* Diagnostics: the gates really ran above; only the reported result is
+     * overridden, so the pending path is exercised with the same side effects
+     * the hardware would produce. */
+    if (fault_take(fault_injection::gate::listener))
+        stopped = false;
+    if (fault_take(fault_injection::gate::gate))
+        reopened = false;
+    if (fault_take(fault_injection::gate::restore))
+        restored = false;
+    if (fault_take(fault_injection::gate::surface))
+        surface = false;
+#endif
     const auto outcome = close_policy::evaluate(stopped, reopened, restored, surface);
     if (outcome == close_policy::outcome::retry_restore) {
         char detail[96] = "portal: falhou:";
@@ -560,8 +596,8 @@ void release_portal() {
 
 void fail_and_close() {
     const auto outcome = attempt_close(true);
-    s_close_state.store(outcome, std::memory_order_release);
-    if (!close_policy::complete(outcome)) {
+    const auto action = s_close_runner.publish(outcome, true, now_ms());
+    if (action != close_runner::action::release) {
         /* Keep the screen (with a retry) and the app service: the SD may still
          * be held, so nothing is released and nothing is rearmed. */
         (void)show_failed_bounded();
@@ -580,11 +616,11 @@ void fail_and_close() {
  * Fechar comes back as soon as the display lock answers. */
 void close_portal(bool announce = true) {
     const auto outcome = attempt_close(false, announce);
-    /* Publish exactly once, before any branch: a close that finally confirms
-     * must clear the pending state, otherwise the worker keeps retrying and
-     * could close the next portal opened in the same boot. */
-    s_close_state.store(outcome, std::memory_order_release);
-    if (close_policy::complete(outcome)) {
+    /* Publishing is the single point that decides release vs. pending: a close
+     * that finally confirms clears the pending state, so the worker stops and
+     * the next portal opened in this boot is never closed by a stale retry. */
+    const auto action = s_close_runner.publish(outcome, announce, now_ms());
+    if (action == close_runner::action::release) {
         s_open_in_flight.store(false);
         release_portal();
         rearm_sequence();
@@ -594,30 +630,23 @@ void close_portal(bool announce = true) {
      * the worker keeps retrying on idle ticks (the button may not be visible if
      * the surface could not be updated). */
     (void)show_failed_bounded();
-    if (announce && s_ports.report != nullptr)
+    if (action == close_runner::action::pending_announce && s_ports.report != nullptr)
         s_ports.report(s_ports.context, close_policy::retry_message(outcome));
 }
 
 void lifecycle_task(void *) {
     command incoming = command::open;
-    TickType_t last_pending_retry = 0;
     for (;;) {
         if (xQueueReceive(s_queue, &incoming, pdMS_TO_TICKS(200)) != pdTRUE) {
             if (s_stopping.load(std::memory_order_acquire))
                 break;
+            std::lock_guard<std::mutex> lock(s_finalize_mutex);
+            if (s_stopping.load(std::memory_order_acquire))
+                break;
             /* Automatic recovery: a pending close is retried here, not only on
              * the physical button (the surface may have failed to update). */
-            const TickType_t now = xTaskGetTickCount();
-            const std::uint32_t since_ms = last_pending_retry == 0
-                                               ? k_pending_retry_ms
-                                               : static_cast<std::uint32_t>(pdTICKS_TO_MS(now - last_pending_retry));
-            if (close_policy::should_retry_now(s_close_state.load(std::memory_order_acquire), since_ms,
-                                               k_pending_retry_ms)) {
-                std::lock_guard<std::mutex> lock(s_finalize_mutex);
-                if (!s_stopping.load(std::memory_order_acquire))
-                    close_portal(false);
-                last_pending_retry = xTaskGetTickCount();
-            }
+            if (s_close_runner.due(now_ms()))
+                close_portal(false);
             continue;
         }
         std::lock_guard<std::mutex> lock(s_finalize_mutex);
@@ -719,6 +748,22 @@ bool request_close() {
 bool active() {
     return s_portal_active.load(std::memory_order_acquire);
 }
+
+#if CONFIG_CYBERDECK_PORTAL_FAULT_INJECTION
+bool debug_arm_close_fault(const char *gate, std::uint32_t count, char *json, std::size_t capacity) {
+    fault_injection::gate target = fault_injection::gate::none;
+    if (json == nullptr || capacity == 0 || !fault_injection::parse_gate(gate, target))
+        return false;
+    {
+        std::lock_guard<std::mutex> lock(s_fault_mutex);
+        fault_injection::arm(s_fault, target, count);
+    }
+    std::snprintf(json, capacity, "{\"gate\":\"%s\",\"remaining\":%lu}",
+                  fault_injection::gate_name(count == 0 ? fault_injection::gate::none : target),
+                  static_cast<unsigned long>(count));
+    return true;
+}
+#endif
 
 } // namespace cyberdeck_portal::lifecycle
 

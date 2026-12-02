@@ -34,13 +34,6 @@ constexpr bool complete(outcome value) {
     return value == outcome::complete;
 }
 
-/* A pending close is retried by the lifecycle worker itself, once per period,
- * so a surface that could not take the display lock never leaves the portal
- * without a recovery path (the user may not even see the Fechar button). */
-constexpr bool should_retry_now(outcome last, std::uint32_t ticks_since_last, std::uint32_t period_ticks) {
-    return !complete(last) && period_ticks != 0 && ticks_since_last >= period_ticks;
-}
-
 /* Terminal line for the user; says what to do instead of only what failed. */
 constexpr const char *retry_message(outcome value) {
     switch (value) {

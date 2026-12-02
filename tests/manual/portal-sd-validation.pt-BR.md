@@ -55,22 +55,89 @@ reabilitado e o terminal mostra o motivo (ex.: `portal: falhou: log`). Toque em
 **Fechar** de novo: a mesma sequência é repetida para os owners pendentes, sem
 reboot. Só quando tudo volta a tela some, o site cai e o SD reabre. Além do
 toque, o próprio worker repete o fechamento a cada 1 s
-(`close_policy::should_retry_now` + `s_close_state`) enquanto o último resultado
-não for `complete`, então a recuperação não depende de o botão estar visível;
+(`close_runner::runner::due`/`publish` + `s_close_runner`) enquanto o último
+resultado não for `complete`, então a recuperação não depende de o botão estar visível;
 essas retentativas refazem a tela e os gates mas não reanunciam a falha no
 terminal (nem a mensagem genérica nem o detalhe `portal: falhou: <owner>`), para
 um defeito persistente não escrever uma linha por segundo.
 
-**Limitação declarada:** a falha não é injetável de fora. O caminho de pendência
-depende de o `bsp_display_lock` expirar ou de um owner falhar no dispositivo, e
-nem a ponte serial nem o site têm acesso a esse ponto. A garantia vem de três
-evidências indiretas, que são as que este roteiro exige registrar quando o
-cenário ocorrer por acaso: `test_portal_handoff` (política de 4 entradas e
-retentativa até `complete`), `test_portal_lifecycle_contract.py` (publicação
-única do resultado, retentativa no ramo ocioso, tela antes de liberar o app) e
-o log `portal pending surface could not be shown` quando o lock não responde.
-Enquanto não houver ocorrência real, P5 permanece **não exercitado no
-hardware**; não trate esse item como aprovado por inspeção.
+### P5.1 — reexercitar a recuperação sob demanda (build de diagnóstico)
+
+A falha real depende do dispositivo, mas o caminho pode ser exercitado de forma
+determinística com a injeção de diagnóstico:
+
+1. Compile com o opt-in sem tocar no build de release:
+
+   ```bash
+   DIAG=/tmp/opencode/cyberdeck5-build-diag
+   mkdir -p "$DIAG"
+   echo 'CONFIG_CYBERDECK_PORTAL_FAULT_INJECTION=y' >> "$DIAG/sdkconfig"
+   idf.py -B "$DIAG" -DSDKCONFIG="$DIAG/sdkconfig" build
+   idf.py -B "$DIAG" -DSDKCONFIG="$DIAG/sdkconfig" -p /dev/ttyACM0 flash
+   ```
+
+   Mantenha o diretório de build **fora do repositório**: `build-diag/` dentro
+   da árvore deixou ~3.2 mil arquivos gerados não ignorados e sujou a identidade
+   do snapshot (observado em 02/dez/2026). `build-diag/` está no `.gitignore`
+   como rede de segurança, mas o caminho externo é o recomendado.
+
+   O `SDKCONFIG` precisa ir como variável do CMake (`-DSDKCONFIG=...`). Exportá-la
+   como variável de ambiente **não** é honrado pelo `idf.py`: o build usa
+   `./sdkconfig`, a opção fica desligada e o binário sai idêntico ao de release
+   (foi observado em 02/dez/2026). Confira que o binário de diagnóstico é maior e
+   que `riscv32-esp-elf-nm -C "$DIAG/cyberdeck5.elf" | grep debug_arm_close_fault`
+   encontra o símbolo.
+
+   O padrão é `n`: um build de release não tem o comando nem o gancho (confira
+   com `riscv32-esp-elf-nm -C build/cyberdeck5.elf | grep debug_arm_close_fault`
+   no build normal — não deve haver símbolo).
+2. Abra o portal normalmente.
+3. Arme a falha no gate que se quer ver falhar:
+
+   ```bash
+   python3 tools/cyberdeck_cli.py portal.debug_fail surface --count 2
+   # resposta: {"gate":"surface","remaining":2}
+   ```
+
+   Gates: `listener`, `gate`, `restore`, `surface`. `--count` aceita **apenas
+   dígitos decimais** de 0 a 999999 (`-1`, `1.5`, `1e3`, `+1` são recusados com
+   `invalid_payload`); `--count 0` desarma. A injeção se desarma sozinha depois
+   do último uso.
+4. Toque em **Fechar**. A tela mostra `Portal pendente` e o terminal registra o
+   motivo; o worker repete a cada 1 s até o gate passar, sem reboot e sem
+   segundo toque.
+5. Evidência esperada: linha `portal: nao foi possivel fechar a tela; toque em
+   Fechar para tentar de novo` no `term.dump`, `:8081` fora depois do sucesso,
+   `:80` e `:8080` de volta, uptime monotônico, `interrupted_boots=0` e o shell
+   local listando o SD.
+6. Grave de novo o build de release (`idf.py -p /dev/ttyACM0 flash`) antes de
+   qualquer validação de release: o binário de diagnóstico nunca é a referência.
+
+Validação do próprio argumento em 02/dez/2026 (build diagnóstico ativo, fw
+1.21.0): `-1`, `1.5`, `1e3` (1000.0), `1000000` e `"2"` como string respondem
+`count must be 0..999999`; `0` desarma (`gate: none`) e `999999` é aceito —
+limite inclusivo. Sem o `-DSDKCONFIG` correto o binário saía idêntico ao de
+release e o comando respondia `unknown_type`; foi assim que o erro apareceu.
+
+Execução registrada em 02/dez/2026 (fw 1.21.0 + injeção): `surface --count 2`,
+um toque em Fechar, `Portal pendente` por ~1–2 s, recuperação automática,
+`:8081` fora, `:80`/`:8080` de volta, uptime monotônico, `interrupted_boots=0`
+e `ls /` funcionando. O release 1.21.0 (opção desligada) responde
+`unknown_type` ao comando, como esperado.
+
+**Cobertura:** o caminho de pendência e a recuperação automática estão
+exercitados (P5.1, com a injeção de diagnóstico) e testados no host em
+`test_portal_close_runner` — política de 4 entradas, cinco falhas seguidas sem
+consumir a retentativa, recuperação liberando o app uma única vez e nova sessão
+sem estado pendente — e em `test_portal_lifecycle_contract.py` (publicação
+única, retentativa no ramo ocioso, tela fechada antes de liberar o app, injeção
+sempre atrás de Kconfig).
+
+**Limitação declarada (permanece):** a falha *do próprio* `bsp_display_lock`
+não é reproduzida — a injeção substitui o resultado do gate depois de ele ter
+rodado de verdade, o que exercita o caminho de pendência com os mesmos efeitos
+colaterais, mas não força o lock do LVGL a expirar. Uma ocorrência real de lock
+expirado continua sendo a evidência que falta para esse recorte específico.
 
 ## Limites conhecidos
 
