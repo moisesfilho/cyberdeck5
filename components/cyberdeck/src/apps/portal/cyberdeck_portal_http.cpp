@@ -32,22 +32,72 @@ constexpr std::size_t k_page_size = 32;
 constexpr rate_limit_policy k_login_limit{5, 60'000'000, 60'000'000};
 
 constexpr char k_page[] = R"PORTAL(<!doctype html>
-<html lang="pt-BR"><meta charset="utf-8"><meta name="viewport" content="width=device-width">
+<html lang="pt-BR"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width">
 <title>Tab5 · Cartão SD</title>
 <style>
-body{font:16px system-ui;background:#111;color:#eee;max-width:760px;margin:2em auto;padding:1em}
-button,input{font:inherit;padding:.55em;margin:.25em;background:#252525;color:#fff;border:1px solid #666}
-button{cursor:pointer}li{padding:.5em;border-bottom:1px solid #444}small{color:#aaa}
-</style>
+:root{--bg:#0b0b0b;--panel:#121212;--bar:#171717;--field:#1c1c1c;--line:#3a3a3a;--text:#e8e8e8;
+  --muted:#9a9a9a;--accent:#8ad7c0;--mono:ui-monospace,SFMono-Regular,Menlo,Consolas,"DejaVu Sans Mono","Liberation Mono",monospace}
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+html{-webkit-text-size-adjust:100%}
+body{margin:0;padding:clamp(.75rem,2vw,1.75rem);background:var(--bg);color:var(--text);
+  font:15px/1.55 var(--mono)}
+.screen{display:flex;flex-direction:column;gap:clamp(.75rem,1.5vw,1.25rem);
+  width:100%;max-width:90rem;margin:0 auto}
+.titlebar{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;
+  gap:.35rem .75rem;padding:.55rem .85rem;background:var(--bar);border:1px solid var(--line);
+  border-radius:.3rem;font-size:.8rem;letter-spacing:.08em;text-transform:uppercase;color:var(--muted)}
+.titlebar .brand{color:var(--accent)}
+.panel{background:var(--panel);border:1px solid var(--line);border-radius:.3rem;
+  padding:clamp(.85rem,2vw,1.25rem)}
+h1{margin:0;font-size:1.1rem;letter-spacing:.08em;text-transform:uppercase}
+.hint{margin:.6rem 0 1.1rem;color:var(--muted);max-width:72ch}
+.controls,.toolbar{display:flex;flex-wrap:wrap;align-items:center;gap:.5rem .75rem;min-width:0}
+.actions{display:flex;flex-wrap:wrap;gap:1rem 2rem;align-items:flex-end;
+  border-top:1px dashed var(--line);padding-top:1rem}
+.action{display:flex;flex-wrap:nowrap;align-items:flex-end;gap:.6rem;min-width:0;flex:1 1 18rem;max-width:34rem}
+label{display:inline-flex;flex-wrap:wrap;align-items:center;gap:.5rem;min-width:0;max-width:100%}
+.action label{flex-direction:column;align-items:stretch;gap:.3rem;flex:1 1 auto;color:var(--muted)}
+input,button{font:inherit;color:var(--text);background:var(--field);border:1px solid var(--line);
+  border-radius:.25rem;padding:.45em .7em}
+input{min-width:0;max-width:100%}
+#code{width:8rem}
+button{cursor:pointer;background:#222}
+button:hover{background:#2c2c2c;border-color:#5f5f5f}
+button:active{transform:translateY(1px)}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+#message{margin:.9rem 0 0;padding-left:.7rem;border-left:2px solid var(--accent);overflow-wrap:anywhere}
+#message:empty{margin:0;padding:0;border:0}
+#main{display:flex;flex-direction:column;gap:1rem}
+#path{color:var(--accent);font-weight:600;min-width:0;overflow-wrap:anywhere}
+#items{list-style:none;margin:0;padding:0;display:grid;gap:.4rem;align-items:start;
+  grid-template-columns:repeat(auto-fill,minmax(min(100%,22rem),1fr))}
+#items li{display:flex;flex-wrap:wrap;align-items:baseline;gap:.15rem .6rem;min-width:0;
+  padding:.45rem .6rem;background:#0f0f0f;border:1px solid #2c2c2c;border-radius:.25rem}
+#items button{flex:1 1 10rem;min-width:0;text-align:left;background:transparent;border:0;padding:.1rem 0;
+  overflow-wrap:anywhere;word-break:break-word}
+#items button:hover{background:transparent;color:var(--accent);text-decoration:underline}
+@media (min-width:60rem){h1{font-size:1.3rem}#items{gap:.5rem}}
+@media (max-width:30rem){.titlebar{font-size:.72rem}.panel{padding:.85rem 1rem}}
+</style></head>
+<body>
+<div class="screen">
+<header class="titlebar"><span class="brand">tab5://portal</span><span>cartão sd</span></header>
+<div class="panel">
 <h1>Cartão SD</h1>
-<p>Digite o código exibido no Tab5. Disponível apenas enquanto a tela do portal estiver aberta.</p>
-<label>Código <input id="code" maxlength="6" autocomplete="off"></label>
-<button id="open">Abrir</button>
+<p class="hint">Digite o código exibido no Tab5. Disponível apenas enquanto a tela do portal estiver aberta.</p>
+<div class="controls"><label>Código <input id="code" maxlength="6" autocomplete="off"></label><button id="open">Abrir</button></div>
 <p id="message" role="status"></p>
-<main id="main" hidden><button id="up">Subir</button><strong id="path"></strong><ul id="items"></ul>
-<label>Enviar arquivo <input id="file" type="file"></label><button id="send">Salvar no SD</button>
-<label>Nova pasta <input id="folder" maxlength="64" autocomplete="off"></label><button id="mk">Criar pasta</button>
+<main id="main" hidden>
+<div class="toolbar"><button id="up">Subir</button><strong id="path"></strong></div>
+<ul id="items"></ul>
+<div class="actions">
+<div class="action"><label>Enviar arquivo <input id="file" type="file"></label><button id="send">Salvar no SD</button></div>
+<div class="action"><label>Nova pasta <input id="folder" maxlength="64" autocomplete="off"></label><button id="mk">Criar pasta</button></div>
+</div>
 </main>
+</div>
+</div>
 <script>
 const $=id=>document.getElementById(id);
 let dir='/', csrf='';

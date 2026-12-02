@@ -646,6 +646,14 @@ O upload transmite bytes crus, recebe `X-Portal-Path` e `X-Portal-SHA256`,
 recalcula o digest no adapter FAT antes da publicação e não sobrescreve.
 O site calcula SHA-256 incremental em JavaScript puro (WebCrypto não está
 disponível em origem HTTP da LAN); a listagem é paginada e escapa JSON.
+A apresentação do site vive no próprio literal `k_page` (HTML/CSS inline, sem
+recurso externo porque a CSP mantém `default-src 'none'`): tipografia monospace
+de sistema, casca fluida até 90 rem, grade de listagem `auto-fill` com
+`minmax(min(100%,22rem),1fr)` para aproveitar a largura no desktop sem
+ultrapassar a viewport no móvel, quebra de nomes/paths longos (`overflow-wrap`),
+`[hidden]{display:none!important}` para a listagem continuar oculta antes do
+login e foco visível em `:focus-visible`. Os ids e os handlers do script são a
+interface do layout: o CSS pode mudar, a marcação que o JS consulta não.
 `stop()` fecha a admissão, para o listener, drena operações e libera o grant;
 erro retém o grant para impedir reabertura prematura do SD normal. O ciclo real
 (abrir, site, fechar, reabrir) foi validado no Tab5 em 01/dez/2026.
@@ -674,7 +682,13 @@ comando responde `unknown_type`.
 de peer LAN + grant autorizado em toda rota, cookie de sessão e CSRF
 (comparação em tempo constante), 409 sem sobrescrita em upload e mkdir, upload
 publicado apenas com corpo completo e SHA-256 conferido, tabela de seis rotas e
-limpeza de sessão/CSRF/credencial em `stop()`. A TU em si é allowlistada no
+limpeza de sessão/CSRF/credencial em `stop()`. Ele também guarda a página
+servida: ids únicos de cada elemento que o script consulta, handlers preservados,
+listagem oculta antes do login (incluindo a prioridade do `[hidden]` sobre as
+regras de display), pilha monospace terminando em `monospace`, ausência de
+recurso externo no CSS, breakpoint de desktop, grade fluida que não força coluna
+maior que a viewport, quebra de nomes longos em `#items button`/`#path` e foco
+visível. A TU em si é allowlistada no
 `coverage_scope_guard` porque depende de `esp_http_server`/LWIP/FreeRTOS.
 `cyberdeck_portal_close_policy.h` decide o resultado de cada tentativa de
 fechamento: só `complete` libera o app, esconde a tela e rearma o handoff;
