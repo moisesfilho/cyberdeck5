@@ -127,9 +127,14 @@ def violations(sources: dict[str, str]) -> Violations:
                   "enqueue must copy exactly the bounded name prefix bytes")
     found.require("xQueueSend(s_queue, &incoming, 0)" in enqueue,
                   "enqueue must never block: a full queue is refused")
-    found.require("!s_closing && !s_shutdown.load" in enqueue and
-                  "s_portal_paused.load" in enqueue and
-                  "s_queue != nullptr && xQueueSend" in enqueue,
+    # Whitespace-insensitive: clang-format re-wraps this expression, and the
+    # contract is about the checks being inside the critical section, not about
+    # where the line breaks fall.
+    enqueue_flat = " ".join(enqueue.split())
+    found.require("!s_closing && !s_shutdown.load" in enqueue_flat and
+                  "s_portal_paused.load" in enqueue_flat and
+                  "s_delivery_disabled.load" in enqueue_flat and
+                  "s_queue != nullptr && xQueueSend" in enqueue_flat,
                   "enqueue must recheck both fences and the live queue under the lock")
 
     # --- delivery: lifecycle-gated callback with owned payload.

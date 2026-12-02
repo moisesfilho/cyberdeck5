@@ -68,12 +68,10 @@ bool orchestrator::budget_for(const char *step, std::uint64_t &left) {
 }
 
 bool orchestrator::reset() {
-    if (state_.load(std::memory_order_acquire) == state::running ||
-        worker_active_.load(std::memory_order_acquire))
+    if (state_.load(std::memory_order_acquire) == state::running || worker_active_.load(std::memory_order_acquire))
         return false;
     std::lock_guard<std::mutex> lock(mutex_);
-    if (state_.load(std::memory_order_acquire) == state::running ||
-        worker_active_.load(std::memory_order_acquire))
+    if (state_.load(std::memory_order_acquire) == state::running || worker_active_.load(std::memory_order_acquire))
         return false;
     /* Close the entry gate before reopening `request`: a launcher that invokes
      * the entry late must not re-run the old sequence. */

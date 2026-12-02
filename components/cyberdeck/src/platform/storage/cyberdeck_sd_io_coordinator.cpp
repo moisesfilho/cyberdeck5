@@ -55,8 +55,8 @@ bool abort_portal_close_global(std::uint64_t owner_token) {
     return owner != nullptr && owner->abort_portal_close(owner_token);
 }
 
-portal_grant_status issue_portal_grant_global(std::uint64_t fence_owner, std::uint64_t portal_owner,
-                                              bool mount_present, portal_grant &out) {
+portal_grant_status issue_portal_grant_global(std::uint64_t fence_owner, std::uint64_t portal_owner, bool mount_present,
+                                              portal_grant &out) {
     auto *owner = global_owner.load(std::memory_order_acquire);
     if (owner == nullptr)
         return portal_grant_status::invalid_state;
@@ -234,9 +234,8 @@ bool coordinator::reopen(std::uint64_t owner) {
 
 bool coordinator::reopen_after_portal(std::uint64_t owner) {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (!owner || state_ != gate_state::closed || close_owner_ != owner ||
-        drained_owner_ != owner || !portal_activation_revoked_ || persistence_failed_ ||
-        active_ != 0 || active_portal_operations_ != 0 ||
+    if (!owner || state_ != gate_state::closed || close_owner_ != owner || drained_owner_ != owner ||
+        !portal_activation_revoked_ || persistence_failed_ || active_ != 0 || active_portal_operations_ != 0 ||
         portal_grant_live_ || portal_admission_open_)
         return false;
     state_ = gate_state::open;
@@ -343,11 +342,11 @@ void coordinator::abandon_portal_grant(std::uint64_t owner_id, std::uint64_t gen
 }
 
 drain_result coordinator::revoke_portal_grant(std::uint64_t owner_id, std::uint64_t generation,
-                                               std::chrono::steady_clock::time_point deadline) noexcept {
+                                              std::chrono::steady_clock::time_point deadline) noexcept {
     std::unique_lock<std::mutex> lock(mutex_);
-    if (generation != 0 && state_ == gate_state::closed && portal_activation_revoked_ &&
-        !portal_grant_live_ && active_portal_operations_ == 0 &&
-        owner_id == revoked_portal_owner_id_ && generation == revoked_portal_generation_)
+    if (generation != 0 && state_ == gate_state::closed && portal_activation_revoked_ && !portal_grant_live_ &&
+        active_portal_operations_ == 0 && owner_id == revoked_portal_owner_id_ &&
+        generation == revoked_portal_generation_)
         return drain_result::drained;
     if (owner_id != portal_owner_id_ || generation == 0 || generation != portal_generation_ || !portal_grant_live_ ||
         state_ != gate_state::closed)

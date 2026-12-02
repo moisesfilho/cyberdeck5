@@ -296,7 +296,7 @@ int main() {
           cyberdeck_sd_io::drain_result::drained);
     cyberdeck_sd_io::portal_grant grant;
     CHECK(coordinator.issue_portal_grant(close_owner, 1, true, grant) == cyberdeck_sd_io::portal_grant_status::ok);
-    struct stat stat_buffer_placeholder {};
+    struct stat stat_buffer_placeholder{};
     const auto list_page = [&grant](std::string_view directory, std::string_view cursor, std::size_t capacity,
                                     std::vector<cyberdeck_portal::fs::entry> &out, bool &more) {
         return cyberdeck_portal::fat::list_page(grant, directory, cursor, capacity, out, more);

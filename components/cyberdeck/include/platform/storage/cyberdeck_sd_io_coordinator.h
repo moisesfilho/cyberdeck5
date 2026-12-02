@@ -172,9 +172,8 @@ std::uint64_t begin_close_global();
 drain_result drain_global(std::uint64_t owner, std::chrono::steady_clock::time_point deadline);
 bool reopen_after_portal_global(std::uint64_t owner);
 bool abort_portal_close_global(std::uint64_t owner);
-portal_grant_status issue_portal_grant_global(std::uint64_t fence_owner, std::uint64_t portal_owner,
-                                              bool mount_present, portal_grant &out);
+portal_grant_status issue_portal_grant_global(std::uint64_t fence_owner, std::uint64_t portal_owner, bool mount_present,
+                                              portal_grant &out);
 bool persistence_failed_global();
-
 
 } // namespace cyberdeck_sd_io

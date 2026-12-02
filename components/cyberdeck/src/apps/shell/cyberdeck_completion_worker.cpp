@@ -239,8 +239,8 @@ bool start(const char *host_root, callback deliver, void *context) {
 }
 
 bool enqueue(const cyberdeck_shell_completion::request &request, std::uint64_t token) {
-    if (token == 0 || s_shutdown.load(std::memory_order_acquire) ||
-        s_portal_paused.load(std::memory_order_acquire) || s_delivery_disabled.load(std::memory_order_acquire))
+    if (token == 0 || s_shutdown.load(std::memory_order_acquire) || s_portal_paused.load(std::memory_order_acquire) ||
+        s_delivery_disabled.load(std::memory_order_acquire))
         return false;
     if (s_lifecycle_mutex == nullptr || request.directory.empty() || request.directory.front() != '/' ||
         request.directory.size() > cyberdeck_shell_completion::k_max_directory_bytes ||
@@ -255,8 +255,8 @@ bool enqueue(const cyberdeck_shell_completion::request &request, std::uint64_t t
         return false;
     const bool accepted = !s_closing && !s_shutdown.load(std::memory_order_acquire) &&
                           !s_portal_paused.load(std::memory_order_acquire) &&
-                          !s_delivery_disabled.load(std::memory_order_acquire) &&
-                          s_queue != nullptr && xQueueSend(s_queue, &incoming, 0) == pdTRUE;
+                          !s_delivery_disabled.load(std::memory_order_acquire) && s_queue != nullptr &&
+                          xQueueSend(s_queue, &incoming, 0) == pdTRUE;
     xSemaphoreGive(s_lifecycle_mutex);
     return accepted;
 }
@@ -285,8 +285,7 @@ bool resume_after_portal() {
     if (xSemaphoreTake(s_lifecycle_mutex, pdMS_TO_TICKS(1000)) != pdTRUE)
         return false;
     const bool stopped = s_task == nullptr && s_queue == nullptr && s_callback == nullptr &&
-                         !s_shutdown.load(std::memory_order_acquire) &&
-                         cyberdeck_sd_io::global_normal_access_ready();
+                         !s_shutdown.load(std::memory_order_acquire) && cyberdeck_sd_io::global_normal_access_ready();
     if (stopped)
         s_portal_paused.store(false, std::memory_order_release);
     xSemaphoreGive(s_lifecycle_mutex);

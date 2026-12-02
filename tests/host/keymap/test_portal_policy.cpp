@@ -628,8 +628,9 @@ void state_transition_cases() {
         {mode::exit, event::exit_complete, true, mode::off},
     };
     static constexpr mode k_modes[] = {mode::off, mode::activating, mode::active, mode::exit};
-    static constexpr event k_actions[] = {event::activate_local, event::activation_complete, event::activation_failed,
-                                           event::activation_rolled_back, event::exit_local, event::exit_complete};
+    static constexpr event k_actions[] = {event::activate_local,    event::activation_complete,
+                                          event::activation_failed, event::activation_rolled_back,
+                                          event::exit_local,        event::exit_complete};
     static constexpr bool k_authorizations[] = {false, true};
 
     for (mode from : k_modes) {

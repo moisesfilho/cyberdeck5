@@ -302,8 +302,8 @@ const fs::filesystem_ops k_read_ops{
 };
 
 const fs::filesystem_ops k_create_ops{
-    nullptr,   open_directory_at, open_regular_at, read_directory, stat_open_file,
-    read_file, create_directory_at, nullptr,       nullptr,        close_handle,
+    nullptr,   open_directory_at,   open_regular_at, read_directory, stat_open_file,
+    read_file, create_directory_at, nullptr,         nullptr,        close_handle,
 };
 
 } // namespace
