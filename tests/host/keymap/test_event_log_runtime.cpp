@@ -720,7 +720,20 @@ int main(int argc, char **argv) {
             }));
         }
         event_log_shim::wait_for_timed_wait_registration(text_task->owner);
-        event_log_shim::advance_ticks(pdMS_TO_TICKS(50));
+        // The long drain finishes on the SIMULATED clock: the exact number of
+        // ticks the owner still needs depends on when each caller registered,
+        // so pump until it reports instead of assuming one fixed advance. This
+        // is what made the scenario flaky on the CI runner (a fixed +50 ticks
+        // left the 200 ms deadline short and the wall-clock wait expired).
+        for (int step = 0; step < 100; ++step) {
+            {
+                std::lock_guard<std::mutex> lock(b.mutex);
+                if (b.done)
+                    break;
+            }
+            event_log_shim::advance_ticks(pdMS_TO_TICKS(10));
+            std::this_thread::yield();
+        }
         { std::unique_lock<std::mutex> lock(b.mutex); assert(b.cv.wait_for(lock, std::chrono::seconds(5), [&] { return b.done; })); assert(b.result == ESP_OK); }
         caller_a.join(); caller_b.join();
         { std::lock_guard<std::mutex> lock(audit_mutex); assert(std::count(audit.begin(), audit.end(), "binary-close") == 1); }
