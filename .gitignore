@@ -20,3 +20,9 @@ tests/host/**/test_*
 
 # Executaveis dos harnesses (diretorios *_harness) tambem sao artefatos locais.
 tests/host/**/*_bin
+
+# Notas de papel por tarefa ficam em subdiretorios locais (docs/agent-state/<task>/).
+# Os registros consolidados `docs/agent-state/<task>.md` nao correspondem a esta
+# regra e continuam rastreaveis; arquivos ja versionados abaixo dela permanecem
+# no indice, porque o ignore nao desrastreia nada.
+docs/agent-state/*/

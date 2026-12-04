@@ -4700,6 +4700,14 @@ O roteiro da ponte serial esta em
 - `tools/cyberdeck_cli.py`: cliente NDJSON host da ponte serial.
 - `components/cyberdeck/CMakeLists.txt`: lista definitiva dos fontes compilados.
 - `tests/host/keymap/Makefile`: lista definitiva dos testes e fontes puros.
+- `docs/agent-state/`: notas de trabalho por papel. Cada subdiretorio
+  `docs/agent-state/<task>/` e area local, coberta por `docs/agent-state/*/` no
+  `.gitignore`; novos arquivos ali ficam ignorados por padrao e exigem
+  `git add -f` para inclusao explicita. Os registros
+  consolidados `docs/agent-state/<task>.md` ficam no nivel superior, nao
+  correspondem a essa regra e continuam rastreaveis. Arquivos ja versionados
+  dentro dos subdiretorios continuam no indice, porque ignorar nao desrastreia;
+  retira-los exigiria `git rm --cached` e decisao explicita.
 
 ## Rastreabilidade de logging do time sync
 
